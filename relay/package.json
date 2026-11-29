@@ -9,12 +9,13 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1 ../app/test/ test/",
-    "test:unit": "node --test --test-concurrency=1 ../app/test/ test/unit/",
-    "test:integration": "node --test --test-concurrency=1 test/integration/",
+    "test": "node ../app/build.mjs --check && node --test --test-concurrency=1 --test-force-exit \"../app/test/*.test.mjs\" \"test/unit/*.test.mjs\" \"test/integration/*.test.mjs\"",
+    "test:unit": "node --test --test-concurrency=1 --test-force-exit \"../app/test/*.test.mjs\" \"test/unit/*.test.mjs\"",
+    "test:integration": "node --test --test-concurrency=1 --test-force-exit \"test/integration/*.test.mjs\"",
+    "build:app": "node ../app/build.mjs",
     "mock": "node ../mock-kick/mock-kick.js --port 8802",
-    "dev": "node ../tools/dev.mjs",
-    "deploy": "wrangler deploy"
+    "dev": "node tools/dev.mjs",
+    "deploy": "wrangler deploy --config wrangler.local.toml"
   },
   "devDependencies": {
     "miniflare": "5.20261127.0-beta",
