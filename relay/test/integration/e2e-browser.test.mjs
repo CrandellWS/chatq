@@ -73,6 +73,25 @@ test('sign in, allow replies, !q song -> entry shown and exactly one reply POSTe
   assert.equal(st.mock.state.sent.length, 1, 'exactly one reply, no loop');
   assert.deepEqual(await names(pageA), ['chatter_c']);
   assert.equal(st.mock.state.subs.size, 1, 'still subscribed after the consent round trip (no self-unsubscribe race)');
+
+  // !pos, Pick random and Draw each produce exactly one reply, in order.
+  const waitSent = async (n) => { const e = Date.now() + 10000; while (Date.now() < e && st.mock.state.sent.length < n) await sleep(50); return st.mock.state.sent.length; };
+  await st.hook({ broadcaster: 'A', sender: 'C', content: '!pos' });
+  assert.equal(await waitSent(2), 2);
+  assert.equal(st.mock.state.sent[1].content, `@chatter_c you're #1 of 1 in the queue${MARKER}`);
+  await pageA.eval("document.getElementById('pickBtn').click(), true");
+  assert.equal(await waitSent(3), 3);
+  assert.equal(st.mock.state.sent[2].content, `@chatter_c you're up!${MARKER}`);
+  await pageA.eval("document.getElementById('drawBtn').click(), true");
+  assert.equal(await waitSent(4), 4);
+  assert.equal(st.mock.state.sent[3].content, `Winner: @chatter_c${MARKER}`);
+  // a viewer trying to make ChatQ type a command
+  await st.hook({ broadcaster: 'A', sender: 'B', content: '!q /ban streamer_a' });
+  assert.equal(await waitSent(5), 5);
+  assert.equal(st.mock.state.sent[4].content, `@streamer_b you're #2 in the queue${MARKER}`);
+  await sleep(2500);
+  assert.equal(st.mock.state.sent.length, 5, 'no extra replies');
+  for (const x of st.mock.state.sent) assert.ok(!/^[!/]/.test(x.content));
 });
 
 test('a second broadcaster never sees the first one\'s chat (and vice versa)', async (t) => {
