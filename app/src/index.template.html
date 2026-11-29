@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Tight CSP: no third-party scripts, no fonts, no images. The only network the page may use is
+     Kick's channel lookup (https://kick.com), Pusher's us2 WebSocket and, ONLY when you configured one,
+     the origin of your own optional key worker (keyUrl).
+     A meta CSP cannot be changed after load, so this tiny bootstrap (the first script, before anything
+     else loads) writes the CSP meta tag: the fixed policy below, plus the keyUrl origin in connect-src when
+     ?keyUrl= is in the URL or a keyUrl is saved in Settings. If anything here fails, the fixed policy is
+     written without any keyUrl origin. Self-hosters who prefer a static tag can replace this script with
+     one <meta http-equiv="Content-Security-Policy" content="..."> line (see README, "Key worker"). -->
+<script>
+'use strict';
+(function () {
+  var BASE = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com";
+  var TAIL = "; img-src data:; base-uri 'none'; form-action 'none'";
+  var origins = [];
+  function add(u) {
+    try {
+      if (typeof u !== 'string' || !u || u.length > 300 || /[\s#]/.test(u)) return;
+      var x = new URL(u);
+      if (x.protocol !== 'https:' || x.username || x.password || !x.hostname) return;
+      if (/^https:\/\/[A-Za-z0-9.:\[\]-]+$/.test(x.origin) && origins.indexOf(x.origin) === -1) origins.push(x.origin);
+    } catch (e) { /* not a usable URL: ignore */ }
+  }
+  try {
+    add(new URLSearchParams(location.search).get('keyUrl'));
+    var saved = null;
+    try { saved = JSON.parse(window.localStorage.getItem('chatqueue_settings') || 'null'); } catch (e) { saved = null; }
+    if (saved && typeof saved === 'object') add(saved.keyUrl);
+  } catch (e) { origins = []; }
+  var m = document.createElement('meta');
+  m.httpEquiv = 'Content-Security-Policy';
+  m.content = BASE + (origins.length ? ' ' + origins.join(' ') : '') + TAIL;
+  document.head.appendChild(m);
+  window.__chatqKeyOrigins = origins.slice(); // read by the app: a keyUrl is only fetched if its origin is allowed here
+})();
+</script>
+<meta name="referrer" content="no-referrer">
+<title>ChatQ: free chat queue for Kick</title>
+<link rel="icon" href="data:,">
+<style>
+:root{
+  --bg:#0e1014; --panel:#171a21; --panel2:#1f232c; --line:#2c313c; --text:#eef1f6; --muted:#9aa3b2;
+  --accent:#53fc18; --accent-ink:#0b1400; --accent2:#7c5cff; --warn:#ffb020; --bad:#ff4d6d; --good:#53fc18;
+  --radius:12px; --tap:44px;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,"Helvetica Neue",Arial,sans-serif;
+  color-scheme:dark;
+}
+:root[data-theme="light"]{
+  --bg:#f5f6f8; --panel:#ffffff; --panel2:#eef0f4; --line:#d7dbe3; --text:#14171c; --muted:#5b6474;
+  --accent:#1f9d00; --accent-ink:#ffffff; --accent2:#5b3df5; --warn:#a86500; --bad:#d0103a; --good:#1f9d00;
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text)}
+html.bg-transparent,html.bg-transparent body{background:transparent!important}
+[hidden]{display:none!important}
+.vh{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+button,input,select{font:inherit;color:inherit}
+a{color:var(--accent2)}
+:focus-visible{outline:3px solid var(--accent2);outline-offset:2px}
+code{background:var(--panel2);padding:.1em .35em;border-radius:6px}
+
+/* ---------- admin / remote ---------- */
+.admin{max-width:900px;margin:0 auto;padding:12px;display:flex;flex-direction:column;gap:12px}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.brand{font-size:1.3rem;margin:0;flex:1 1 auto;min-width:0}
+.brand .sub{font-size:.8rem;font-weight:500;color:var(--muted);margin-left:.4em}
+.connect{display:flex;gap:8px;flex:1 1 320px;min-width:0}
+.connect input{flex:1 1 auto;min-width:0}
+input[type=text],input[type=number],input:not([type]),select{
+  min-height:var(--tap);padding:.45em .7em;border-radius:10px;border:1px solid var(--line);background:var(--panel2);max-width:100%}
+.btn{min-height:var(--tap);min-width:var(--tap);padding:.45em .9em;border-radius:10px;border:1px solid var(--line);
+  background:var(--panel2);cursor:pointer;font-weight:600;touch-action:manipulation}
+.btn:hover{border-color:var(--muted)}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+.btn.danger{color:var(--bad)}
+.btn.danger.armed{background:var(--bad);color:#fff}
+.btn.small{min-height:38px;padding:.3em .7em;font-size:.9rem}
+.toggle[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+.toggle[aria-pressed="false"]{background:var(--bad);color:#fff;border-color:transparent}
+.status{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-size:.8rem;padding:.25em .6em;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted)}
+.chip::before{content:"";display:inline-block;width:.6em;height:.6em;border-radius:50%;margin-right:.4em;background:var(--muted);vertical-align:.05em}
+.chip[data-state="pending"]::before{background:var(--warn)}
+.chip[data-state="ok"]::before{background:var(--good)}
+.chip[data-state="error"]::before{background:var(--bad)}
+.notice{display:flex;flex-direction:column;gap:6px}
+.notice p{margin:0;padding:.6em .8em;border-radius:10px;background:var(--panel);border-left:4px solid var(--warn)}
+.notice p.bad{border-left-color:var(--bad)}
+.notice p.info{border-left-color:var(--accent2)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px}
+.panel>summary{cursor:pointer;font-weight:700;min-height:32px;display:list-item}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.toolbar h2{margin:0 auto 0 0;font-size:1.1rem}
+.count{display:inline-block;min-width:1.6em;text-align:center;padding:0 .4em;border-radius:999px;background:var(--panel2);font-size:.9rem}
+.hint{color:var(--muted);margin:.6em 0;font-size:.92rem}
+.list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.row{display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:center;padding:8px;border-radius:10px;background:var(--panel2);border:2px solid transparent}
+.row .pos{font-weight:800;min-width:1.8em;text-align:center;color:var(--muted)}
+.row .main{min-width:0}
+.row .user{font-weight:700;overflow-wrap:anywhere}
+.row .text{overflow-wrap:anywhere;unicode-bidi:isolate}
+.row .meta{font-size:.8rem;color:var(--muted)}
+.row .acts{display:flex;gap:6px}
+.row.picked{border-color:var(--accent);box-shadow:0 0 0 3px rgba(83,252,24,.25);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 25%,transparent)}
+.tag{font-size:.72rem;font-weight:800;background:var(--accent);color:var(--accent-ink);border-radius:6px;padding:.05em .4em;margin-left:.4em;vertical-align:.1em}
+.done .row{opacity:.6}
+.empty{color:var(--muted);text-align:center;margin:1em 0}
+.addform{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.addform input{flex:1 1 140px;min-width:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:10px}
+.field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.field label{font-size:.85rem;color:var(--muted)}
+.field .err{color:var(--bad);font-size:.8rem}
+.check{flex-direction:row;align-items:center;gap:10px;min-height:var(--tap)}
+.check input{width:22px;height:22px}
+.urlrow{display:flex;gap:8px;margin:.3em 0 .8em}
+.urlrow input{flex:1 1 auto;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.82rem}
+ol.steps{margin:.3em 0 0 1.2em;padding:0}
+ol.steps li{margin:.25em 0}
+footer{color:var(--muted);font-size:.85rem;text-align:center;padding:8px 0 20px}
+textarea{font:inherit;color:inherit;width:100%;max-width:100%;min-height:6em;padding:.45em .7em;border-radius:10px;border:1px solid var(--line);background:var(--panel2);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.85rem;resize:vertical}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.82rem;overflow-wrap:anywhere;word-break:break-all}
+.drawres{margin-top:10px;padding:10px;border-radius:10px;background:var(--panel2);border-left:4px solid var(--accent)}
+.drawres .win{font-size:1.25rem;font-weight:800;overflow-wrap:anywhere}
+.drawres dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:.5em 0 0}
+.drawres dt{color:var(--muted);font-size:.85rem}
+.drawres dd{margin:0;min-width:0}
+.opts{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-top:10px}
+.opts .field{flex:0 1 auto}
+.opts input[type=number]{width:6.5em}
+.hist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
+.hist li{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:8px;border-radius:10px;background:var(--panel2)}
+.hist .hw{font-weight:700;overflow-wrap:anywhere;flex:1 1 140px;min-width:0}
+.hist .hm{color:var(--muted);font-size:.8rem}
+.verdict{font-weight:800}
+.verdict.ok{color:var(--good)} .verdict.bad{color:var(--bad)}
+.modlog{list-style:none;margin:6px 0 0;padding:0;font-size:.85rem;color:var(--muted)}
+.modlog li{overflow-wrap:anywhere;padding:2px 0}
+@media (max-width:520px){
+  .row{grid-template-columns:auto 1fr}
+  .row .acts{grid-column:1 / -1;justify-content:flex-end}
+  .toolbar h2{flex:1 0 100%}
+}
+
+/* ---------- overlay ---------- */
+html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
+.overlay{--rows:8;position:relative;height:100vh;width:100vw;overflow:hidden;padding:.5em .7em;display:flex;flex-direction:column;
+  font-size:clamp(11px, min(calc(100vh / ((var(--rows) + 2.8) * 1.95)), 4.5vw), 56px);line-height:1.35;
+  text-shadow:0 1px 2px rgba(0,0,0,.55)}
+:root[data-theme="light"] .overlay{text-shadow:none}
+.ov-head{display:flex;align-items:baseline;gap:.5em;white-space:nowrap;overflow:hidden;margin-bottom:.25em}
+.ov-title{font-weight:800;font-size:1.2em;overflow:hidden;text-overflow:ellipsis}
+.ov-state{font-size:.7em;font-weight:800;padding:.1em .5em;border-radius:999px;background:var(--accent);color:var(--accent-ink);text-shadow:none}
+.ov-state.closed{background:var(--bad);color:#fff}
+.ov-hint{font-size:.75em;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
+.ov-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.15em;min-height:0}
+.ov-row{display:flex;gap:.45em;align-items:baseline;white-space:nowrap;overflow:hidden;padding:.2em .45em;border-radius:.4em;
+  background:rgba(23,26,33,.72);background:color-mix(in srgb,var(--panel) 72%,transparent);border:.1em solid transparent;max-height:3em}
+.ov-row .pos{font-weight:800;color:var(--accent);min-width:1.3em}
+.ov-row .user{font-weight:700;flex:0 0 auto;max-width:45%;overflow:hidden;text-overflow:ellipsis}
+.ov-row .text{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--muted);unicode-bidi:isolate}
+.ov-row.picked{border-color:var(--accent);background:rgba(83,252,24,.25);background:color-mix(in srgb,var(--accent) 22%,var(--panel))}
+.ov-row.picked .text{color:var(--text)}
+.ov-more,.ov-err{font-size:.8em;color:var(--muted);padding:.15em .45em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-err{color:var(--bad)}
+/* winner banner: sized from the viewport (not from the row count) so it stays big and readable */
+.ov-banner{position:absolute;left:3%;right:3%;top:50%;transform:translateY(-50%);max-height:90%;overflow:hidden;text-align:center;
+  padding:.35em .6em;border-radius:.5em;border:.12em solid var(--accent);
+  background:rgba(23,26,33,.9);background:color-mix(in srgb,var(--panel) 90%,transparent);
+  font-size:clamp(14px, min(11vh, 6.5vw), 140px);line-height:1.15}
+.ovb-label{font-size:.45em;font-weight:800;letter-spacing:.12em;color:var(--accent)}
+.ovb-names{font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;unicode-bidi:isolate}
+.ovb-fp{font-size:.28em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.enter{animation:qIn .35s ease-out}
+.leave{animation:qOut .3s ease-in forwards;pointer-events:none}
+@keyframes qIn{from{opacity:0;transform:translateX(-.8em)}to{opacity:1;transform:none}}
+@keyframes qOut{from{opacity:1;max-height:3em}to{opacity:0;transform:translateX(.8em);max-height:0;padding-top:0;padding-bottom:0;margin:0}}
+@media (prefers-reduced-motion:reduce){.enter,.leave{animation-duration:.01s}}
+
+/* ---------- self-test ---------- */
+.selftest{max-width:900px;margin:0 auto;padding:16px}
+.selftest li.ok{color:var(--good)} .selftest li.bad{color:var(--bad);font-weight:700}
+</style>
+</head>
+<body>
+
+<main id="admin" class="admin" hidden>
+  <header class="bar">
+    <h1 class="brand">ChatQ <span class="sub" id="roleLabel">free chat queue for Kick</span></h1>
+    <form id="connectForm" class="connect" autocomplete="off">
+      <label for="channelInput" class="vh">Kick channel name</label>
+      <input id="channelInput" type="text" placeholder="Your Kick channel name" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="100">
+      <button id="connectBtn" type="submit" class="btn primary">Connect</button>
+    </form>
+    <button id="openToggle" type="button" class="btn toggle" aria-pressed="true">Queue OPEN</button>
+  </header>
+
+  <div class="status" aria-label="Connection status">
+    <span class="chip" id="stLookup" data-state="idle">Lookup</span>
+    <span class="chip" id="stSocket" data-state="idle">Socket</span>
+    <span class="chip" id="stSub" data-state="idle">Chat</span>
+    <span class="chip" id="stMsgs" data-state="idle">Msgs seen: 0</span>
+  </div>
+
+  <div id="notice" class="notice" role="status" aria-live="polite"></div>
+
+  <section class="panel" aria-labelledby="queueHeading">
+    <div class="toolbar">
+      <h2 id="queueHeading">Queue <span class="count" id="openCount">0</span></h2>
+      <button id="pickBtn" type="button" class="btn">Pick random</button>
+      <button id="clearAllBtn" type="button" class="btn danger">Clear all</button>
+    </div>
+    <p class="hint" id="cmdHint"></p>
+    <ol id="list" class="list" aria-label="Open entries"></ol>
+    <p id="emptyMsg" class="empty">No one in the queue yet.</p>
+    <form id="addForm" class="addform" autocomplete="off">
+      <label for="addUser" class="vh">Name to add</label>
+      <input id="addUser" type="text" placeholder="Add by hand: name" maxlength="40">
+      <label for="addText" class="vh">Text (optional)</label>
+      <input id="addText" type="text" placeholder="Text (optional)" maxlength="200">
+      <button type="submit" class="btn">Add</button>
+    </form>
+    <details id="doneBox" class="panel" style="margin-top:12px">
+      <summary>Done <span class="count" id="doneCount">0</span></summary>
+      <div class="toolbar" style="margin:8px 0"><button id="clearDoneBtn" type="button" class="btn small danger">Clear done</button></div>
+      <ol id="doneList" class="list done" aria-label="Done entries"></ol>
+    </details>
+    <div class="toolbar" style="margin-top:10px">
+      <button id="csvEntriesBtn" type="button" class="btn small">Export entries (CSV)</button>
+    </div>
+    <div id="modBox" hidden>
+      <p class="hint" id="modHint" style="margin-bottom:0"></p>
+      <ol id="modLog" class="modlog" aria-label="Mod command log"></ol>
+    </div>
+  </section>
+
+  <section class="panel" id="drawBox" aria-labelledby="drawHeading">
+    <div class="toolbar">
+      <h2 id="drawHeading">Giveaway draw</h2>
+      <button id="drawBtn" type="button" class="btn primary">Draw winner</button>
+      <button id="bannerBtn" type="button" class="btn small" hidden>Hide banner</button>
+    </div>
+    <p class="hint">Picks from the <b>open</b> entries with a seed and a published method anyone can re-check (see "Verify a draw" below and the README). Everyone in the queue can win: ChatQ cannot see who is subscribed.</p>
+    <div class="opts">
+      <div class="field"><label for="setDrawCount">Winners per draw</label><input id="setDrawCount" type="number" min="1" max="20" inputmode="numeric"></div>
+      <div class="field"><label for="setBannerSecs">Banner seconds (0 = until hidden)</label><input id="setBannerSecs" type="number" min="0" max="3600" inputmode="numeric"></div>
+      <div class="field check"><input id="setDrawExclude" type="checkbox"><label for="setDrawExclude">Exclude previous winners</label></div>
+    </div>
+    <div id="drawResult" class="drawres" hidden aria-live="polite"></div>
+    <details class="panel" id="verifyBox" style="margin-top:12px">
+      <summary>Verify a draw</summary>
+      <p class="hint">Paste a seed and the entry list (one name per line, in order). ChatQ recomputes the list hash and the winners with the published method.</p>
+      <div class="grid">
+        <div class="field"><label for="vSeed">Seed (hex)</label><input id="vSeed" type="text" spellcheck="false" autocapitalize="off" maxlength="64" class="mono"></div>
+        <div class="field"><label for="vCount">Winners</label><input id="vCount" type="number" min="1" max="20" inputmode="numeric" value="1"></div>
+      </div>
+      <div class="field" style="margin-top:8px"><label for="vList">Entry list (one per line)</label><textarea id="vList" spellcheck="false" autocapitalize="off"></textarea></div>
+      <div class="toolbar" style="margin-top:8px"><button id="vBtn" type="button" class="btn">Verify</button></div>
+      <div id="vOut" class="hint" role="status" aria-live="polite"></div>
+    </details>
+    <details class="panel" id="historyBox" style="margin-top:12px">
+      <summary>Draw history <span class="count" id="drawCountBadge">0</span></summary>
+      <div class="toolbar" style="margin:8px 0">
+        <button id="csvDrawsBtn" type="button" class="btn small">Export history (CSV)</button>
+        <button id="clearDrawsBtn" type="button" class="btn small danger">Clear history</button>
+      </div>
+      <ol id="drawList" class="hist" aria-label="Draw history"></ol>
+    </details>
+  </section>
+
+  <details class="panel" id="settingsBox">
+    <summary>Settings</summary>
+    <div class="grid">
+      <div class="field">
+        <label for="setCommand">Join command</label>
+        <input id="setCommand" type="text" spellcheck="false" autocapitalize="off" maxlength="25">
+        <span class="err" id="setCommandErr" aria-live="polite"></span>
+      </div>
+      <div class="field">
+        <label for="setTitle">Queue title (shown on overlay)</label>
+        <input id="setTitle" type="text" maxlength="40">
+      </div>
+      <div class="field">
+        <label for="setMax">Max people in queue</label>
+        <input id="setMax" type="number" min="1" max="500" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="setRows">Overlay rows</label>
+        <input id="setRows" type="number" min="1" max="30" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="setTheme">Theme</label>
+        <select id="setTheme"><option value="dark">Dark</option><option value="light">Light</option></select>
+      </div>
+      <div class="field check">
+        <input id="setTextMode" type="checkbox">
+        <label for="setTextMode">Keep what viewers type (off = names only)</label>
+      </div>
+      <div class="field">
+        <label for="setRoom">Chatroom ID (optional, skips lookup)</label>
+        <input id="setRoom" type="text" inputmode="numeric" maxlength="12" placeholder="digits only">
+        <span class="err" id="setRoomErr" aria-live="polite"></span>
+      </div>
+      <div class="field">
+        <label for="setKey">Kick chat key (overrides the one in index.html)</label>
+        <input id="setKey" type="text" spellcheck="false" autocapitalize="off" maxlength="64" placeholder="empty = use the key in index.html">
+        <span class="err" id="setKeyErr" aria-live="polite"></span>
+      </div>
+      <div class="field">
+        <label for="setKeyUrl">Key worker URL (optional, https://, your own)</label>
+        <input id="setKeyUrl" type="text" spellcheck="false" autocapitalize="off" maxlength="300" placeholder="empty = off">
+        <span class="err" id="setKeyUrlErr" aria-live="polite"></span>
+      </div>
+      <div class="field check">
+        <input id="setMod" type="checkbox">
+        <label for="setMod">Mod commands in chat (!next !clear !open !close !draw), mods and broadcaster only</label>
+      </div>
+      <span class="err" id="setModErr" aria-live="polite"></span>
+    </div>
+    <p class="hint">Mod commands are OFF by default. ChatQ trusts the badges in Kick's chat feed, which it cannot verify, so treat them as a convenience, not security. They never post in chat.</p>
+    <details>
+      <summary class="hint" style="cursor:pointer">Chat feed diagnostics (badge shape)</summary>
+      <p class="hint">Shape of the last chat message's sender (field names and types only, no values), and the badges ChatQ read. Use this to check the real Kick payload (TEST-CHECKLIST).</p>
+      <p class="mono" id="diagShape">No chat message seen yet.</p>
+    </details>
+  </details>
+
+  <section class="panel" id="obsBox" aria-labelledby="obsHeading">
+    <h2 id="obsHeading" style="margin:0 0 .4em;font-size:1.1rem">Show it on stream (OBS)</h2>
+    <label for="overlayUrl" class="hint" style="display:block;margin:0">Overlay URL (OBS Browser Source)</label>
+    <div class="urlrow"><input id="overlayUrl" type="text" readonly><button type="button" class="btn small" data-copy="overlayUrl">Copy</button></div>
+    <label for="remoteUrl" class="hint" style="display:block;margin:0">Controls URL (OBS Custom Browser Dock)</label>
+    <div class="urlrow"><input id="remoteUrl" type="text" readonly><button type="button" class="btn small" data-copy="remoteUrl">Copy</button></div>
+    <ol class="steps">
+      <li>In OBS: Sources, +, Browser. Paste the <b>Overlay URL</b>. Untick "Local file". Set width/height to the size you want.</li>
+      <li>In OBS: Docks (or View, Docks), Custom Browser Docks. Paste the <b>Controls URL</b>. You now run the queue from inside OBS.</li>
+      <li>Tell chat: <code id="cmdShow2">!q</code> to join.</li>
+    </ol>
+    <p class="hint">The overlay in OBS listens to chat by itself, so OBS is all you need open. This page and the OBS overlay keep <b>separate</b> lists unless you use the OBS dock for controls.</p>
+  </section>
+
+  <footer>
+    <span id="footRole">ChatQ only listens while this page or the OBS overlay is open. It never posts in chat.</span>
+    <br>ChatQ <span id="appVersion">v2.0.0</span> &middot; <a href="?selftest=1">Run self-test</a>
+  </footer>
+</main>
+
+<div id="overlay" class="overlay" hidden aria-live="polite">
+  <div class="ov-head">
+    <span class="ov-title" id="ovTitle">Queue</span>
+    <span class="ov-state" id="ovState">OPEN</span>
+    <span class="ov-hint" id="ovHint"></span>
+  </div>
+  <ol class="ov-list" id="ovList"></ol>
+  <div class="ov-more" id="ovMore" hidden></div>
+  <div class="ov-err" id="ovErr" hidden></div>
+  <div class="ov-banner" id="ovBanner" hidden role="status">
+    <div class="ovb-label" id="ovbLabel">WINNER</div>
+    <div class="ovb-names" id="ovbNames" dir="auto"></div>
+    <div class="ovb-fp" id="ovbFp"></div>
+  </div>
+</div>
+
+<section id="selftest" class="selftest" hidden>
+  <h1>ChatQ self-test</h1>
+  <p id="stSummary">Running...</p>
+  <ol id="stResults"></ol>
+  <p><a href="./">Back to ChatQ</a></p>
+</section>
+
+<script id="chatq-core">
+/*@inline src/core.js*/
+</script>
+<script id="chatq-replies">
+/*@inline src/replies.js*/
+</script>
+<script id="kick-relay-client">
+/*@inline src/kick-relay-client.js*/
+</script>
+<script id="chatq-app">
+/*@inline src/app.js*/
+</script>
+</body>
+</html>
