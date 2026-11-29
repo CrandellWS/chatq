@@ -21,7 +21,9 @@
       v: SCHEMA, channel: '', command: '!q', open: true, maxEntries: MAX_ENTRIES_CAP, textMode: true,
       overlayCount: 8, theme: 'dark', title: 'Queue', key: '', roomId: '', connected: false, urlSig: '',
       // new in v2
-      keyUrl: '', modCommands: false, drawCount: 1, drawExclude: true, bannerSecs: 60
+      keyUrl: '', modCommands: false, drawCount: 1, drawExclude: true, bannerSecs: 60,
+      // new in v3: optional "Sign in with Kick" relay and replies (replies are always OFF by default)
+      chatSource: 'pusher', relayUrl: '', replies: false, replyTpl: null, replyClosed: false
     };
     // Mod command words are fixed (the "!" prefix is the same as the join command's, which always starts with "!").
     const MOD_WORDS = ['next', 'clear', 'open', 'close', 'draw'];
@@ -89,6 +91,19 @@
       return u.href;
     }
     function keyUrlOrigin(input) { const h = normalizeKeyUrl(input); return h ? new URL(h).origin : null; }
+    // Relay URL (v3): an origin only. https:// for any host; http:// only for loopback (local testing).
+    // Returns the origin ("https://relay.example") or null.
+    function normalizeRelayUrl(input) {
+      const s = String(input == null ? '' : input).trim();
+      if (!s || s.length > 300 || /[\s#?]/.test(s)) return null;
+      let u;
+      try { u = new URL(s); } catch (e) { return null; }
+      if (u.username || u.password || !u.hostname) return null;
+      if (u.pathname !== '/' && u.pathname !== '') return null;
+      const loop = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+      if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loop)) return null;
+      return u.origin;
+    }
     // A join command spelled like a mod command ("!draw") would be ambiguous, so the two cannot be combined.
     function modCollision(command) { return MOD_WORDS.indexOf(String(command || '').slice(1).toLowerCase()) !== -1; }
 
@@ -113,6 +128,12 @@
       s.drawCount = clampInt(r.drawCount, 1, DRAW_MAX_WINNERS, DEFAULT_SETTINGS.drawCount);
       if (typeof r.drawExclude === 'boolean') s.drawExclude = r.drawExclude;
       s.bannerSecs = clampInt(r.bannerSecs, 0, 3600, DEFAULT_SETTINGS.bannerSecs);
+      s.chatSource = r.chatSource === 'relay' ? 'relay' : 'pusher';
+      if (typeof r.relayUrl === 'string') s.relayUrl = normalizeRelayUrl(r.relayUrl) || '';
+      s.replies = r.replies === true;
+      s.replyClosed = r.replyClosed === true;
+      const R = root.ChatQReplies;
+      s.replyTpl = R ? R.sanitizeTemplates(r.replyTpl) : null;
       return s;
     }
 
@@ -526,7 +547,7 @@
       formatAgo: formatAgo, genId: genId,
       // v2
       SCHEMA: SCHEMA, UNREADABLE: UNREADABLE, MOD_WORDS: MOD_WORDS, normalizeKeyUrl: normalizeKeyUrl, keyUrlOrigin: keyUrlOrigin,
-      modCollision: modCollision, sanitizeBadges: sanitizeBadges, sanitizeEntry: sanitizeEntry, markSeen: markSeen, clearOpen: clearOpen,
+      normalizeRelayUrl: normalizeRelayUrl, modCollision: modCollision, sanitizeBadges: sanitizeBadges, sanitizeEntry: sanitizeEntry, markSeen: markSeen, clearOpen: clearOpen,
       migrate: migrate, canonicalUser: canonicalUser, canonicalList: canonicalList, acceptU32: acceptU32, rejectionIndex: rejectionIndex,
       drawMessage: drawMessage, drawWinners: drawWinners, drawPool: drawPool, previousWinners: previousWinners, seedHex: seedHex,
       sanitizeDraws: sanitizeDraws, addDrawRecord: addDrawRecord, csvCell: csvCell, toCsv: toCsv, entriesCsv: entriesCsv, drawsCsv: drawsCsv,

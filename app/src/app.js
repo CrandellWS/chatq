@@ -356,6 +356,99 @@
   }
 
   /* =====================================================================
+   * KICK SIGN-IN SOURCE (v3, optional). Same shape as createKickSource:
+   * connect(opts) / disconnect() / target, and the same events. Chat comes from
+   * the relay WebSocket (Kick's signed chat.message.sent webhooks), so the badges
+   * are Kick's own. Uses window.KickRelay (inlined above). Also exposes sign-in,
+   * sign-out and send for the reply engine.
+   * ===================================================================== */
+  function isLoopbackHost(h) { return h === '127.0.0.1' || h === 'localhost' || h === '[::1]'; }
+  function relayBadgeTypes(b) {
+    const out = [];
+    if (!b || typeof b !== 'object') return out;
+    if (b.broadcaster === true) out.push('broadcaster');
+    if (b.moderator === true) out.push('moderator');
+    if (b.subscriber === true) out.push('subscriber');
+    return out;
+  }
+  function createRelaySource(onEvent) {
+    let client = null, clientUrl = '', target = null, run = 0, msgCount = 0;
+    function emit(ev) { try { onEvent(ev); } catch (e) { console.error(e); } }
+    function status(step, state, detail) { emit({ type: 'status', step: step, state: state, detail: detail || '' }); }
+    function getClient(url) {
+      const origin = Core.normalizeRelayUrl(url);
+      if (!origin || typeof window.KickRelay !== 'object') return null;
+      if (client && clientUrl === origin) return client;
+      if (client) { const old = client; old.disconnect().catch(function () {}); }
+      clientUrl = origin;
+      const testing = isLoopbackHost(location.hostname) && isLoopbackHost(new URL(origin).hostname);
+      client = window.KickRelay.create({ workerUrl: origin, mode: 'proxy', allowTestHosts: testing });
+      client.on('chat', onChat).on('status', onStatus).on('error', onError);
+      return client;
+    }
+    function onChat(n) {
+      if (!target) return;
+      msgCount++;
+      emit({ type: 'count', n: msgCount });
+      const badges = relayBadgeTypes(n.badges);
+      emit({ type: 'diag', shape: Core.describeShape({ badges: n.badges }, 3) + ' (from Kick sign-in)', badges: badges });
+      emit({ type: 'message', platform: 'kick', via: 'relay', user: String(n.user || '(unknown)'), text: String(n.text || ''),
+        id: n.id ? String(n.id) : null, ts: Number.isFinite(n.ts) ? n.ts : Date.now(), badges: badges, verifiedBadges: true });
+    }
+    function onStatus(e) {
+      const st = e && e.status;
+      if (st === 'connected') { status('socket', 'ok', 'relay connected'); status('sub', 'ok', 'Kick webhooks'); emit({ type: 'subscribed' }); }
+      else if (st === 'reconnecting') { status('sub', 'idle'); status('socket', 'pending', 'reconnecting' + (e.detail && e.detail.delayMs ? ' in ' + Math.round(e.detail.delayMs / 1000) + 's' : '')); }
+      else if (st === 'subscribed') status('sub', 'pending', 'subscribed, opening socket');
+      else if (st === 'signedout') { status('lookup', 'error', 'signed out'); status('socket', 'idle'); status('sub', 'idle'); }
+      else if (st === 'error') status('socket', 'error', String(e.detail || 'error'));
+      emit({ type: 'relay' });
+    }
+    function onError(e) {
+      if (!e || !e.code) return;
+      if (e.code === 'overflow') emit({ type: 'notice', code: 'relayov', level: 'warn', text: e.message });
+      else if (e.code === 'rate_limited') emit({ type: 'notice', code: 'relayrl', level: 'warn', text: 'Kick or the relay is rate limiting. ChatQ waits and retries.' });
+      else if (e.code !== 'token_expired' && e.code !== 'evicted') emit({ type: 'notice', code: 'relay', level: 'bad', text: 'Kick sign-in: ' + Core.cleanText(e.message || e.code, 200) });
+      emit({ type: 'relay' });
+    }
+    function connect(opts) {
+      const mine = ++run;
+      target = opts; msgCount = 0;
+      emit({ type: 'count', n: 0 });
+      status('sub', 'idle'); status('socket', 'idle');
+      const c = getClient(opts.relayUrl);
+      if (!c) { status('lookup', 'error', 'no relay'); return; }
+      const sess = c.session();
+      if (!sess) { status('lookup', 'error', 'not signed in'); return; }
+      status('lookup', 'ok', 'signed in as ' + Core.cleanText(sess.user.name || sess.user.slug || '?', 40));
+      status('socket', 'pending', 'connecting to relay');
+      c.connect(sess.user.slug || undefined).then(function () {
+        if (mine !== run) return;
+        emit({ type: 'relay' });
+      }, function (e) {
+        if (mine !== run) return;
+        status('socket', 'error', e && e.code ? e.code : 'failed');
+        emit({ type: 'notice', code: 'conn', level: 'bad', text: 'Kick sign-in: could not connect (' + Core.cleanText(e && (e.message || e.code) || 'error', 160) + ').' });
+        emit({ type: 'relay' });
+      });
+    }
+    function disconnect() {
+      ++run; target = null;
+      if (client) client.disconnect().catch(function () {});
+      status('lookup', 'idle'); status('socket', 'idle'); status('sub', 'idle');
+    }
+    return {
+      connect: connect, disconnect: disconnect,
+      get target() { return target; },
+      client: function (url) { return getClient(url); },
+      send: function (text) {
+        if (!client || !target) return Promise.reject(Object.assign(new Error('not connected'), { code: 'not_connected' }));
+        return client.send(text);
+      }
+    };
+  }
+
+  /* =====================================================================
    * APP
    * ===================================================================== */
   const P = new URLSearchParams(location.search);
@@ -387,7 +480,14 @@
   };
   const seenLocal = new Set();
   const modRate = {};
-  let source = null;
+  let source = null;          // the active chat source (public feed or Kick sign-in)
+  let pusherSource = null;
+  let relaySource = null;
+  const R = window.ChatQReplies;
+  const POS_COMMAND = '!pos';
+  // Relay/sign-in state shown in the UI (and sent to the OBS controls dock).
+  S.relay = { configured: false, signedIn: false, name: '', slug: '', canSend: false, reason: 'signedout', connected: false };
+  S.replyLog = [];
   let bc = null;
   let lastTargetSig = '';
   let drawBusy = false;
@@ -458,7 +558,14 @@
       case 'remove': mutate(function (s) { Core.removeEntry(s.queue, String(cmd.id)); }); break;
       case 'clearAll': mutate(function (s) { Core.clearAll(s.queue); }); break;
       case 'clearDone': mutate(function (s) { Core.clearDone(s.queue); }); break;
-      case 'pick': mutate(function (s) { Core.setPicked(s.queue, cmd.id == null ? null : String(cmd.id)); }); break;
+      case 'pick': {
+        const ok = mutate(function (s) { return Core.setPicked(s.queue, cmd.id == null ? null : String(cmd.id)); });
+        if (ok && cmd.announce === true && cmd.id != null) {
+          const picked = S.queue.entries.find(function (x) { return x.id === String(cmd.id); });
+          if (picked) queueReply({ kind: 'picked', user: picked.user });
+        }
+        break;
+      }
       case 'open': mutate(function (s) { s.settings.open = !!cmd.value; }); break;
       case 'add':
         mutate(function (s) { Core.addEntry(s.queue, s.settings, { user: cmd.user, text: cmd.text, id: cmd.id, manual: true }, now); });
@@ -468,7 +575,7 @@
         mutate(function (s) {
           const merged = Object.assign({}, s.settings);
           ['command', 'maxEntries', 'textMode', 'overlayCount', 'theme', 'title', 'key', 'roomId', 'channel',
-            'keyUrl', 'modCommands', 'drawCount', 'drawExclude', 'bannerSecs'].forEach(function (k) {
+            'keyUrl', 'modCommands', 'drawCount', 'drawExclude', 'bannerSecs', 'chatSource', 'relayUrl', 'replies', 'replyTpl', 'replyClosed'].forEach(function (k) {
             if (Object.prototype.hasOwnProperty.call(patch, k)) merged[k] = patch[k];
           });
           // reject a join command that collides with a mod command while mod commands are on
@@ -479,6 +586,7 @@
           s.settings = Core.sanitizeSettings(merged);
         });
         syncConnection();
+        refreshRelayInfo();
         break;
       }
       case 'draw': runDraw('streamer'); break;
@@ -507,24 +615,47 @@
 
   // Make the live connection match settings (channel/room/key + connected flag). Called after any change,
   // including changes made in another tab, so every tab in the same browser converges.
-  function syncConnection(force) {
-    if (!isHost || !source) return;
+  // v3: which source to use. Kick sign-in only when it is selected, the relay origin is allowed by this
+  // page's CSP, and this browser holds a session for that relay; otherwise the public feed (read-only).
+  function relayUsable() {
     const st = S.settings;
-    const want = st.connected && (st.channel || st.roomId);
+    if (st.chatSource !== 'relay' || !st.relayUrl || !relaySource) return { ok: false, why: 'off' };
+    if ((window.__chatqRelayOrigins || []).indexOf(st.relayUrl) === -1) return { ok: false, why: 'reload' };
+    const c = relaySource.client(st.relayUrl);
+    if (!c || !c.session()) return { ok: false, why: 'signedout' };
+    return { ok: true, why: '', session: c.session() };
+  }
+  function syncConnection(force) {
+    if (!isHost || !pusherSource) return;
+    const st = S.settings;
+    const ru = relayUsable();
+    const useRelay = ru.ok;
+    const want = st.connected && (useRelay || st.channel || st.roomId);
+    const nextSource = useRelay ? relaySource : pusherSource;
+    const other = useRelay ? pusherSource : relaySource;
+    if (other && other.target) other.disconnect();
+    source = nextSource;
     const cur = source.target;
+    if (st.chatSource === 'relay' && !useRelay) {
+      setNotice('relaysrc', 'warn', ru.why === 'reload' ? 'Kick sign-in is selected, but this page was loaded before the relay URL was set. Reload the page (and the OBS overlay).'
+        : 'Kick sign-in is selected, but this browser is not signed in' + (st.relayUrl ? '' : ' (no relay URL set)') + '. Reading the public chat feed instead; replies are off.');
+    } else if (S.notices.relaysrc) setNotice('relaysrc', null);
     if (!want) {
       lastTargetSig = '';
       if (cur) source.disconnect();
       if (!st.channel && !st.roomId && role === 'overlay') setNotice('conn', 'bad', 'No channel set. Add ?channel=yourname to this URL.');
+      refreshRelayInfo();
       return;
     }
-    const next = { channel: st.channel, roomId: st.roomId, key: effectiveKey(), keyUrl: st.keyUrl };
+    const next = useRelay ? { via: 'relay', relayUrl: st.relayUrl, slug: ru.session.user.slug || '' }
+      : { channel: st.channel, roomId: st.roomId, key: effectiveKey(), keyUrl: st.keyUrl };
     const sig = JSON.stringify(next);
     // Don't retry a failed lookup/key on every storage event from another tab: only on a real change or Connect.
-    if (!force && sig === lastTargetSig) return;
+    if (!force && sig === lastTargetSig && cur) return;
     lastTargetSig = sig;
     setNotice('conn', null); setNotice('nomsgs', null); setNotice('key', null);
     source.connect(next);
+    refreshRelayInfo();
   }
 
   function onSourceEvent(ev) {
@@ -538,6 +669,7 @@
       case 'notice': setNotice(ev.code, ev.level, ev.text, ev.link); break;
       case 'message': onChat(ev); break;
       case 'diag': S.diag = { shape: ev.shape, badges: ev.badges }; if (role === 'admin') renderDiag(); break;
+      case 'relay': refreshRelayInfo(); break;
       default: break;
     }
   }
@@ -548,14 +680,120 @@
       seenLocal.add(ev.id);
       if (seenLocal.size > 2000) seenLocal.delete(seenLocal.values().next().value);
     }
+    // Never react to ChatQ's own replies (by message id, marker, or broadcaster + same text).
+    if (selfGuard.isOwn(ev)) return;
     if (S.settings.modCommands) {
       const word = Core.parseModCommand(ev.text, S.settings.command);
       if (word) { onModCommand(word, ev); return; } // a mod command is never also a join
     }
+    const replying = ev.via === 'relay' && S.settings.replies;
+    const msgId = ev.id ? ev.platform + ':' + ev.id : null;
+    if (replying && S.settings.command.toLowerCase() !== POS_COMMAND && Core.matchCommand(ev.text, POS_COMMAND) !== null) {
+      // !pos changes nothing; the shared "seen" list makes sure only one listening page answers it.
+      const first = mutate(function (s) { return msgId ? Core.markSeen(s.queue, msgId) : true; });
+      if (!first) return;
+      const user = Core.cleanUser(ev.user);
+      const inQueue = Core.openEntries(S.queue).some(function (e) { return e.user.toLowerCase() === user.toLowerCase(); });
+      queueReply({ kind: inQueue ? 'pos' : 'notin', user: user });
+      return;
+    }
     const rest = Core.matchCommand(ev.text, S.settings.command);
     if (rest === null) return;
-    mutate(function (s) {
-      return Core.addEntry(s.queue, s.settings, { user: ev.user, text: rest, msgId: ev.id ? ev.platform + ':' + ev.id : null, badges: ev.badges }, Date.now());
+    const r = mutate(function (s) {
+      return Core.addEntry(s.queue, s.settings, { user: ev.user, text: rest, msgId: msgId, badges: ev.badges }, Date.now());
+    });
+    if (!replying || !r) return;
+    if (r.ok) queueReply({ kind: r.action === 'added' ? 'joined' : 'already', user: r.entry.user, text: r.entry.text });
+    else if (r.reason === 'closed' && S.settings.replyClosed) queueReply({ kind: 'closed', user: Core.cleanUser(ev.user) });
+  }
+
+  /* ---------- v3: replies (only through Kick sign-in, only when switched on) ----------
+   * One page per browser sends (the holder of the Web Lock "chatq-reply-sender"); other listening pages
+   * hand their replies to it over the BroadcastChannel. The outbox enforces the rate limits. */
+  const selfGuard = R.createSelfGuard();
+  let isLeader = false, leaderAbort = null;
+  const outbox = R.createOutbox({
+    send: function (text) {
+      selfGuard.noteSent(text, null); // before sending: Kick's webhook echo can arrive before the reply returns
+      return relaySource.send(text).then(function (res) { if (res && res.messageId) selfGuard.noteSent(null, res.messageId); return res; });
+    },
+    resolve: function (item) {
+      loadAll();
+      const open = Core.openEntries(S.queue);
+      const key = String(item.user || '').toLowerCase();
+      const i = open.findIndex(function (e) { return e.user.toLowerCase() === key; });
+      return i < 0 ? null : { pos: i + 1, count: open.length };
+    },
+    templates: function () { return S.settings.replyTpl || R.DEFAULT_TEMPLATES; },
+    onLog: function (l) { S.replyLog.push(l); if (S.replyLog.length > 30) S.replyLog.shift(); render(); },
+    onError: function (code) {
+      if (code === 'sending_disabled' || code === 'relay_send_disabled') {
+        mutate(function (s) { s.settings.replies = false; });
+        setNotice('reply', 'bad', code === 'relay_send_disabled' ? 'Replies turned off: the relay operator has sending disabled.' : 'Replies turned off: this sign-in does not allow sending (chat:write).');
+        refreshRelayInfo();
+      }
+    }
+  });
+  // Read-only diagnostics for tests and troubleshooting (no tokens, no chat text).
+  window.__chatqState = function () {
+    return { role: role, source: source === relaySource ? 'relay' : source === pusherSource ? 'pusher' : 'none', target: !!(source && source.target),
+      relay: Object.assign({}, S.relay), replies: S.settings.replies, leader: isLeader, outbox: outbox.size, effective: repliesEffective(),
+      clientStatus: relaySource && S.settings.relayUrl && relaySource.client(S.settings.relayUrl) ? relaySource.client(S.settings.relayUrl).status : null };
+  };
+  function repliesEffective() {
+    return isHost && S.settings.replies === true && !!relaySource && source === relaySource && !!relaySource.target && S.relay.canSend && S.relay.connected;
+  }
+  function updateLeadership() {
+    const want = repliesEffective();
+    const locks = navigator.locks && typeof navigator.locks.request === 'function' ? navigator.locks : null;
+    if (!want) {
+      if (leaderAbort) { leaderAbort.abort(); leaderAbort = null; }
+      isLeader = false; outbox.clear();
+      return;
+    }
+    if (!locks) { isLeader = role === 'admin'; return; } // no Web Locks: only the main page sends
+    if (leaderAbort) return;
+    const ac = new AbortController();
+    leaderAbort = ac;
+    locks.request('chatq-reply-sender', { signal: ac.signal }, function () {
+      if (ac.signal.aborted) return null;
+      isLeader = true; render();
+      return new Promise(function (resolve) { ac.signal.addEventListener('abort', function () { isLeader = false; resolve(); }); });
+    }).catch(function () { if (leaderAbort === ac) { isLeader = false; leaderAbort = null; } });
+  }
+  function validReplyItem(it) {
+    if (!it || typeof it !== 'object' || R.KINDS.indexOf(it.kind) === -1) return null;
+    const out = { kind: it.kind, user: Core.cleanUser(typeof it.user === 'string' ? it.user : '') };
+    if (typeof it.text === 'string') out.text = Core.cleanText(it.text, 200);
+    if (Array.isArray(it.users)) out.users = it.users.slice(0, 20).filter(function (u) { return typeof u === 'string'; }).map(Core.cleanUser);
+    return out;
+  }
+  function queueReply(item) {
+    if (!isHost || !S.settings.replies) return;
+    const it = validReplyItem(item);
+    if (!it) return;
+    if (isLeader && repliesEffective()) outbox.push(it);
+    else if (bc) { try { bc.postMessage({ t: 'reply', item: it }); } catch (e) { /* ignore */ } }
+  }
+  // Updates S.relay from the sign-in client (async: reads the relay's /config once). Several refreshes can
+  // overlap (sign-in finishing, socket status changes); only the NEWEST one is applied, so a slow older
+  // answer can never flip the state back (e.g. briefly disable the Reply switch).
+  let relayGen = 0;
+  function refreshRelayInfo() {
+    if (!isHost || !relaySource) { updateLeadership(); return; }
+    const gen = ++relayGen;
+    const st = S.settings;
+    const c = st.relayUrl && (window.__chatqRelayOrigins || []).indexOf(st.relayUrl) !== -1 ? relaySource.client(st.relayUrl) : null;
+    if (!c) {
+      S.relay = { configured: !!st.relayUrl, signedIn: false, name: '', slug: '', canSend: false, reason: st.relayUrl ? 'reload' : 'no_relay', connected: false };
+      updateLeadership(); render(); broadcastState(); return;
+    }
+    c.canSend().then(function (cs) { return cs; }, function () { return { ok: false, reason: 'relay_unreachable' }; }).then(function (cs) {
+      if (gen !== relayGen) return; // superseded by a newer refresh
+      const sess = c.session();
+      S.relay = { configured: true, signedIn: !!sess, name: sess ? Core.cleanText(sess.user.name || '', 40) : '', slug: sess ? Core.cleanText(sess.user.slug || '', 40) : '',
+        canSend: !!cs.ok && !!sess, reason: cs.reason || '', connected: c.status === 'connected' && source === relaySource && !!relaySource.target };
+      updateLeadership(); render(); broadcastState();
     });
   }
 
@@ -631,6 +869,7 @@
         if (first) Core.setPicked(s.queue, first.id);
       });
       setNotice('draw', null);
+      queueReply({ kind: 'winner', users: rec.winners.map(function (w) { return w.user; }) });
       return rec;
     }).catch(function (e) {
       setNotice('draw', 'bad', e && e.message ? e.message : 'The draw failed.');
@@ -642,7 +881,8 @@
   function snapshot() {
     return { t: 'state', hostId: hostId, role: role, settings: S.settings, queue: { entries: S.queue.entries, picked: S.queue.picked },
       draws: { draws: S.draws.draws, banner: S.draws.banner }, modlog: S.modlog,
-      status: S.status, notices: S.notices, connected: !!(source && source.target), at: Date.now() };
+      status: S.status, notices: S.notices, connected: !!(source && source.target), at: Date.now(),
+      relay: S.relay, repliesActive: repliesEffective() };
   }
   function broadcastState() { if (bc && isHost) { try { bc.postMessage(snapshot()); } catch (e) { console.error(e); } } }
   let bTimer = null;
@@ -657,6 +897,7 @@
       if (isHost) {
         if (d.t === 'hello') broadcastState();
         else if (d.t === 'cmd') applyCmd(d.cmd);
+        else if (d.t === 'reply') { const it = validReplyItem(d.item); if (it && isLeader && repliesEffective()) outbox.push(it); }
       } else if (role === 'remote' && d.t === 'state') {
         S.lastHostAt = Date.now();
         S.settings = Core.sanitizeSettings(d.settings);
@@ -666,6 +907,8 @@
         if (d.status && typeof d.status === 'object') S.status = d.status;
         S.remoteNotices = d.notices && typeof d.notices === 'object' ? d.notices : {};
         S.remoteRole = d.role; S.remoteConnected = !!d.connected;
+        if (d.relay && typeof d.relay === 'object') S.relay = d.relay;
+        if (typeof d.repliesActive === 'boolean') S.remoteRepliesActive = d.repliesActive;
         delete S.notices.remote;
         render();
       }
@@ -825,6 +1068,7 @@
     if (st.key) q.set('key', st.key);
     if (st.keyUrl) q.set('keyUrl', st.keyUrl);
     if (st.modCommands) q.set('mod', '1');
+    if (st.chatSource === 'relay' && st.relayUrl) { q.set('src', 'relay'); q.set('relay', st.relayUrl); }
     q.set('admin', 'false'); q.set('bg', 'transparent');
     q.set('theme', st.theme); q.set('rows', String(st.overlayCount));
     if (st.title !== 'Queue') q.set('title', st.title);
@@ -962,8 +1206,51 @@
     $('setDrawExclude').checked = st.drawExclude;
     $('overlayUrl').value = overlayUrl();
     $('remoteUrl').value = remoteUrl();
-    renderDraws(); renderModlog(); renderDiag();
+    renderDraws(); renderModlog(); renderDiag(); renderRelay();
     renderStatus(); renderNotices();
+  }
+
+  const REPLY_WHY = {
+    no_relay: 'Set a relay URL and sign in with Kick to use replies.',
+    reload: 'Reload this page so its security policy allows the relay URL.',
+    signedout: 'Sign in with Kick first.',
+    missing_scope: 'Your Kick sign-in does not allow sending yet: click "Allow replies".',
+    not_allowed: 'Click "Allow replies" to let ChatQ send.',
+    relay_send_disabled: 'The relay operator has sending turned off (SEND_ENABLED), so replies are not possible with this relay.',
+    relay_unreachable: 'The relay cannot be reached right now.',
+    direct_mode: 'This relay runs in direct mode; ChatQ replies need a relay in proxy mode.'
+  };
+  function renderRelay() {
+    const st = S.settings, ri = S.relay || {};
+    const remote = role === 'remote';
+    $('setSource').value = st.chatSource;
+    const ru = $('setRelayUrl'); if (document.activeElement !== ru) ru.value = st.relayUrl;
+    $('relayStateBadge').textContent = ri.signedIn ? (ri.connected ? 'connected' : 'signed in') : st.chatSource === 'relay' ? 'not signed in' : 'off';
+    $('relayWho').textContent = ri.signedIn ? 'Signed in as ' + (ri.name || ri.slug || '?') + (ri.slug ? ' (kick.com/' + ri.slug + ')' : '') + '.' : remote ? 'Sign in from the main ChatQ page in this browser.' : 'Not signed in.';
+    $('signInBtn').hidden = remote || !!ri.signedIn;
+    $('signInBtn').disabled = !st.relayUrl;
+    $('signOutBtn').hidden = remote || !ri.signedIn;
+    const why = ri.canSend ? '' : (REPLY_WHY[ri.reason] || 'Replies are not available right now.');
+    $('allowRepliesBtn').hidden = remote || !(ri.signedIn && (ri.reason === 'missing_scope' || ri.reason === 'not_allowed'));
+    const box = $('setReplies');
+    box.checked = st.replies;
+    box.disabled = !st.replies && !ri.canSend; // can always be switched OFF
+    const active = remote ? !!S.remoteRepliesActive : repliesEffective();
+    $('replyWhy').textContent = st.replies && !active ? 'Replies are switched on but NOT active: ' + (why || 'connect with Kick sign-in first.') : why;
+    const tpl = st.replyTpl || R.DEFAULT_TEMPLATES;
+    document.querySelectorAll('[data-tpl]').forEach(function (n) { if (document.activeElement !== n) n.value = tpl[n.dataset.tpl] || ''; });
+    $('setReplyClosed').checked = st.replyClosed;
+    // the big indicator
+    const banner = $('replyBanner');
+    banner.hidden = !st.replies;
+    banner.classList.toggle('inactive', !active);
+    $('replyBannerLabel').textContent = active ? 'REPLIES ON' : 'REPLIES SWITCHED ON, NOT ACTIVE';
+    $('replyBannerText').textContent = active ? 'ChatQ is posting in your Kick chat as ' + (ri.name || ri.slug || 'you') + '.' : (why || 'Connect with Kick sign-in to start replying.');
+    const ol = $('replyLog'); ol.textContent = '';
+    S.replyLog.slice().reverse().forEach(function (l) { ol.appendChild(el('li', '', new Date(l.at).toLocaleTimeString() + '  ' + l.kind + ': ' + l.text.replace(new RegExp(R.MARKER, 'g'), ''))); });
+    $('footRole').textContent = role === 'remote' ? $('footRole').textContent : active
+      ? 'ChatQ only listens while this page or the OBS overlay is open. Reply in chat is ON: it posts in your chat.'
+      : 'ChatQ only listens while this page or the OBS overlay is open. It never posts in chat unless you sign in and turn on Reply in chat.';
   }
 
   function renderOverlay() {
@@ -1035,7 +1322,7 @@
     $('pickBtn').addEventListener('click', function () {
       const id = Core.pickRandomId(S.queue, Math.random);
       if (!id) { setNotice('pick', 'info', 'Nobody to pick yet.'); setTimeout(function () { setNotice('pick', null); }, 3000); return; }
-      act({ op: 'pick', id: id });
+      act({ op: 'pick', id: id, announce: true });
       const e = S.queue.entries.find(function (x) { return x.id === id; });
       if (e) { setNotice('pick', 'info', 'Picked: ' + e.user); setTimeout(function () { setNotice('pick', null); }, 5000); }
       setTimeout(function () { const li = $('list').querySelector('.picked'); if (li && li.scrollIntoView) li.scrollIntoView({ block: 'nearest' }); }, 100);
@@ -1126,7 +1413,55 @@
         else { let ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; } done(ok); }
       });
     });
+    // v3: Kick sign-in and replies
+    $('setSource').addEventListener('change', function (e) { act({ op: 'settings', patch: { chatSource: e.target.value } }); });
+    $('setRelayUrl').addEventListener('change', function (e) {
+      const v = e.target.value.trim(); const origin = !v ? '' : Core.normalizeRelayUrl(v);
+      const needReload = origin && (window.__chatqRelayOrigins || []).indexOf(origin) === -1;
+      $('setRelayUrlErr').textContent = origin === null ? 'Use the relay\'s plain https:// address (no path).' : needReload ? 'Saved. Reload this page (and the OBS overlay) so its security policy allows ' + origin + '.' : '';
+      if (origin !== null) act({ op: 'settings', patch: { relayUrl: origin, chatSource: origin ? 'relay' : S.settings.chatSource } });
+    });
+    $('signInBtn').addEventListener('click', function () { startSignIn(false); });
+    $('allowRepliesBtn').addEventListener('click', function () { startSignIn(true); });
+    $('signOutBtn').addEventListener('click', function (e) {
+      confirmTwice(e.currentTarget, 'Sign out', 'Tap again to sign out', function () {
+        const c = relaySource && S.settings.relayUrl ? relaySource.client(S.settings.relayUrl) : null;
+        mutate(function (s) { s.settings.replies = false; });
+        if (relaySource) relaySource.disconnect();
+        (c ? c.signOut() : Promise.resolve()).catch(function () {}).then(function () { syncConnection(true); refreshRelayInfo(); });
+      });
+    });
+    $('setReplies').addEventListener('change', function (e) { act({ op: 'settings', patch: { replies: e.target.checked } }); });
+    $('replyOffBtn').addEventListener('click', function () { act({ op: 'settings', patch: { replies: false } }); });
+    document.querySelectorAll('[data-tpl]').forEach(function (n) {
+      n.addEventListener('change', function () {
+        const t = Object.assign({}, S.settings.replyTpl || R.DEFAULT_TEMPLATES);
+        t[n.dataset.tpl] = n.value;
+        act({ op: 'settings', patch: { replyTpl: t } });
+      });
+    });
+    $('setReplyClosed').addEventListener('change', function (e) { act({ op: 'settings', patch: { replyClosed: e.target.checked } }); });
+    $('relayAcceptBtn').addEventListener('click', function () {
+      const origin = $('relayConfirm')._origin;
+      $('relayConfirm').hidden = true;
+      if (origin) act({ op: 'settings', patch: { relayUrl: origin, chatSource: 'relay' } });
+    });
+    $('relayRejectBtn').addEventListener('click', function () { $('relayConfirm').hidden = true; });
     setInterval(render, 15000); // refresh "joined Xm ago"
+  }
+
+  // Sign in (or re-consent with chat:write) through the configured relay. Redirects to Kick.
+  function startSignIn(withSend) {
+    const url = S.settings.relayUrl;
+    if (!url) { setNotice('relay', 'bad', 'Set the relay URL first.'); return; }
+    if ((window.__chatqRelayOrigins || []).indexOf(url) === -1) { setNotice('relay', 'bad', 'Reload this page first so its security policy allows ' + url + '.'); return; }
+    const c = relaySource.client(url);
+    if (!c) { setNotice('relay', 'bad', 'The Kick sign-in client is not available.'); return; }
+    mutate(function (s) { s.settings.chatSource = 'relay'; });
+    const p = withSend ? c.setAllowSending(true) : c.signIn({ withSend: false });
+    Promise.resolve(p).then(function () { refreshRelayInfo(); }, function (e) {
+      setNotice('relay', 'bad', 'Could not start Kick sign-in: ' + Core.cleanText(e && (e.message || e.code) || 'error', 160));
+    });
   }
 
   /* ---------- self-test (pure functions; open index.html?selftest=1) ---------- */
@@ -1416,11 +1751,21 @@
         ['https://key.example.workers.dev/', 'https://k.example/x?y=1', null, null, null, null, null, null, null]);
     });
     t('keyUrl origin', function () { return eq(Core.keyUrlOrigin('https://k.example:8443/a?b=1'), 'https://k.example:8443'); });
-    t('CSP meta written by the bootstrap: fixed policy + only configured keyUrl origins', function () {
+    t('CSP meta written by the bootstrap: fixed policy + only configured keyUrl and relay origins', function () {
       const metas = document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]');
       const o = window.__chatqKeyOrigins || [];
-      const want = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (o.length ? ' ' + o.join(' ') : '') + "; img-src data:; base-uri 'none'; form-action 'none'";
-      return eq([metas.length, metas[0] && metas[0].content, o.every(function (x) { return /^https:\/\/[^/\s;]+$/.test(x); })], [1, want, true]);
+      const x = window.__chatqConnectExtra || [];
+      const want = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (x.length ? ' ' + x.join(' ') : '') + "; img-src data:; base-uri 'none'; form-action 'none'";
+      const relayOk = x.slice(o.length).every(function (v) { return /^(https:\/\/|wss:\/\/|(http|ws):\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$)[^/\s;]+$/.test(v) || /^(http|ws):\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(v); });
+      return eq([metas.length, metas[0] && metas[0].content, o.every(function (v) { return /^https:\/\/[^/\s;]+$/.test(v); }), relayOk], [1, want, true, true]);
+    });
+    t('v3: relay URL validation: origin only, https (http only for loopback)', function () {
+      const n = Core.normalizeRelayUrl;
+      return eq([n('https://r.example.workers.dev'), n('https://r.example/'), n('https://r.example/x'), n('http://r.example'), n('http://127.0.0.1:8801'), n('https://u:p@r.example'), n('https://r.example?x=1'), n('')],
+        ['https://r.example.workers.dev', 'https://r.example', null, null, 'http://127.0.0.1:8801', null, null, null]);
+    });
+    t('v3: replies are OFF by default and cannot come from old data', function () {
+      return eq([Core.sanitizeSettings(null).replies, Core.sanitizeSettings({ replies: 'true' }).replies, Core.migrate({ settings: clone(V1_SETTINGS) }).settings.replies, Core.sanitizeSettings(null).chatSource], [false, false, false, 'pusher']);
     });
 
     await Promise.all(pending);
@@ -1474,13 +1819,62 @@
       }
     }
     if (isHost) {
-      source = createKickSource(onSourceEvent);
+      pusherSource = createKickSource(onSourceEvent);
+      relaySource = createRelaySource(onSourceEvent);
+      source = pusherSource;
       applyUrlSettings();
+      applyUrlRelay();
       if (role === 'overlay' && !S.settings.channel && !S.settings.roomId) setNotice('conn', 'bad', 'No channel set. Add ?channel=yourname to this URL.');
-      syncConnection();
+      if (P.has('code') || P.has('error')) finishSignIn(); else syncConnection();
+      refreshRelayInfo();
       setInterval(broadcastState, 10000);
     }
     render();
+  }
+
+  // v3: ?relay= and ?src= from the URL. The OBS overlay takes them as given (it cannot sign in by itself and a
+  // session is only ever used with the relay that created it). The main page asks before switching relays.
+  function applyUrlRelay() {
+    const raw = P.get('relay');
+    const origin = raw ? Core.normalizeRelayUrl(raw) : null;
+    if (role === 'overlay') {
+      if (origin || P.get('src')) {
+        mutate(function (s) {
+          if (origin) s.settings.relayUrl = origin;
+          if (P.get('src') === 'relay' || P.get('src') === 'pusher') s.settings.chatSource = P.get('src');
+        });
+      }
+      return;
+    }
+    if (role === 'admin' && raw) {
+      if (!origin) { S.notices.relayurl = { level: 'warn', text: 'The relay in this URL was ignored: it must be a plain https:// address.' }; return; }
+      if (origin === S.settings.relayUrl) return;
+      $('relayConfirmUrl').textContent = origin;
+      $('relayConfirm')._origin = origin;
+      $('relayConfirm').hidden = false;
+    }
+  }
+
+  // v3: back from Kick's sign-in page (?code=&state=, or ?error=).
+  function finishSignIn() {
+    const url = S.settings.relayUrl;
+    const c = url && (window.__chatqRelayOrigins || []).indexOf(url) !== -1 ? relaySource.client(url) : null;
+    if (!c) { setNotice('relay', 'bad', 'Back from Kick sign-in, but no relay URL is set on this page.'); syncConnection(); return; }
+    setNotice('relay', 'info', 'Finishing Kick sign-in...');
+    c.handleRedirect().then(function (sess) {
+      if (!sess) { setNotice('relay', 'bad', 'Kick sign-in did not finish. Please try again.'); syncConnection(); refreshRelayInfo(); return; }
+      setNotice('relay', null);
+      mutate(function (s) {
+        s.settings.chatSource = 'relay';
+        if (sess.user && sess.user.slug) s.settings.channel = Core.normalizeSlug(sess.user.slug) || s.settings.channel;
+        s.settings.connected = true;
+      });
+      syncConnection(true);
+      refreshRelayInfo();
+    }, function (e) {
+      setNotice('relay', 'bad', 'Kick sign-in failed: ' + Core.cleanText(e && (e.message || e.code) || 'error', 160));
+      syncConnection();
+    });
   }
 
   try { boot(); } catch (e) { console.error(e); }

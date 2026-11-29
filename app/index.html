@@ -4,11 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Tight CSP: no third-party scripts, no fonts, no images. The only network the page may use is
-     Kick's channel lookup (https://kick.com), Pusher's us2 WebSocket and, ONLY when you configured one,
-     the origin of your own optional key worker (keyUrl).
+     Kick's channel lookup (https://kick.com), Pusher's us2 WebSocket and, ONLY when you configured them,
+     the origin of your own optional key worker (keyUrl) and of the optional sign-in relay (relayUrl,
+     https:// and wss:// for that one origin; http:// and ws:// only for a loopback test relay).
      A meta CSP cannot be changed after load, so this tiny bootstrap (the first script, before anything
      else loads) writes the CSP meta tag: the fixed policy below, plus the keyUrl origin in connect-src when
-     ?keyUrl= is in the URL or a keyUrl is saved in Settings. If anything here fails, the fixed policy is
+     ?keyUrl= is in the URL or a keyUrl is saved in Settings (same for ?relay= / a saved relay URL; a relay
+     from the URL is still only USED after you confirm it). If anything here fails, the fixed policy is
      written without any keyUrl origin. Self-hosters who prefer a static tag can replace this script with
      one <meta http-equiv="Content-Security-Policy" content="..."> line (see README, "Key worker"). -->
 <script>
@@ -17,6 +19,21 @@
   var BASE = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com";
   var TAIL = "; img-src data:; base-uri 'none'; form-action 'none'";
   var origins = [];
+  var relay = [];
+  function addRelay(u) {
+    try {
+      if (typeof u !== 'string' || !u || u.length > 300 || /[\s#?]/.test(u)) return;
+      var x = new URL(u);
+      if (x.username || x.password || !x.hostname || (x.pathname !== '/' && x.pathname !== '')) return;
+      var loop = x.hostname === '127.0.0.1' || x.hostname === 'localhost' || x.hostname === '[::1]';
+      var ws;
+      if (x.protocol === 'https:') ws = 'wss://' + x.host;
+      else if (x.protocol === 'http:' && loop) ws = 'ws://' + x.host;
+      else return;
+      if (!/^https?:\/\/[A-Za-z0-9.:\[\]-]+$/.test(x.origin)) return;
+      if (relay.indexOf(x.origin) === -1) relay.push(x.origin, ws);
+    } catch (e) { /* not a usable URL: ignore */ }
+  }
   function add(u) {
     try {
       if (typeof u !== 'string' || !u || u.length > 300 || /[\s#]/.test(u)) return;
@@ -30,12 +47,17 @@
     var saved = null;
     try { saved = JSON.parse(window.localStorage.getItem('chatqueue_settings') || 'null'); } catch (e) { saved = null; }
     if (saved && typeof saved === 'object') add(saved.keyUrl);
-  } catch (e) { origins = []; }
+    addRelay(new URLSearchParams(location.search).get('relay'));
+    if (saved && typeof saved === 'object') addRelay(saved.relayUrl);
+  } catch (e) { origins = []; relay = []; }
+  var extra = origins.concat(relay);
   var m = document.createElement('meta');
   m.httpEquiv = 'Content-Security-Policy';
-  m.content = BASE + (origins.length ? ' ' + origins.join(' ') : '') + TAIL;
+  m.content = BASE + (extra.length ? ' ' + extra.join(' ') : '') + TAIL;
   document.head.appendChild(m);
   window.__chatqKeyOrigins = origins.slice(); // read by the app: a keyUrl is only fetched if its origin is allowed here
+  window.__chatqRelayOrigins = relay.filter(function (x) { return /^https?:/.test(x); }); // same for the relay
+  window.__chatqConnectExtra = extra.slice();
 })();
 </script>
 <meta name="referrer" content="no-referrer">
@@ -148,6 +170,16 @@ textarea{font:inherit;color:inherit;width:100%;max-width:100%;min-height:6em;pad
   .toolbar h2{flex:1 0 100%}
 }
 
+/* ---------- v3: sign-in relay and replies ---------- */
+.replybanner{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:.7em .9em;border-radius:var(--radius);
+  background:var(--bad);color:#fff;font-weight:800;font-size:1.1rem;border:3px solid #fff3}
+.replybanner.inactive{background:var(--warn);color:#111}
+.replybanner .rb-text{flex:1 1 220px;min-width:0;font-weight:700;font-size:.95rem}
+.replybanner .btn{background:#fff;color:#111;border-color:transparent}
+.relaywho{font-weight:700}
+.tplgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 12px;margin-top:8px}
+.panel h3{margin:14px 0 4px;font-size:1rem}
+
 /* ---------- overlay ---------- */
 html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 .overlay{--rows:8;position:relative;height:100vh;width:100vw;overflow:hidden;padding:.5em .7em;display:flex;flex-direction:column;
@@ -200,6 +232,19 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     </form>
     <button id="openToggle" type="button" class="btn toggle" aria-pressed="true">Queue OPEN</button>
   </header>
+
+  <div id="replyBanner" class="replybanner" hidden role="status" aria-live="polite">
+    <span id="replyBannerLabel">REPLIES ON</span>
+    <span class="rb-text" id="replyBannerText"></span>
+    <button id="replyOffBtn" type="button" class="btn small">Turn replies off</button>
+  </div>
+
+  <div id="relayConfirm" class="notice" hidden>
+    <p class="bad">This link asks ChatQ to use the sign-in relay <code id="relayConfirmUrl"></code>.
+      Only accept a relay you trust: it sees your Kick sign-in in transit.
+      <button id="relayAcceptBtn" type="button" class="btn small">Use this relay</button>
+      <button id="relayRejectBtn" type="button" class="btn small">Ignore</button></p>
+  </div>
 
   <div class="status" aria-label="Connection status">
     <span class="chip" id="stLookup" data-state="idle">Lookup</span>
@@ -274,6 +319,54 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     </details>
   </section>
 
+  <details class="panel" id="relayBox">
+    <summary>Kick sign-in (optional): real badges and replies <span class="count" id="relayStateBadge">off</span></summary>
+    <p class="hint">Without sign-in, ChatQ reads your public chat feed (read-only, nothing to set up). With
+      <b>Sign in with Kick</b>, chat comes through Kick's official webhooks via a small relay, with real
+      subscriber and moderator badges, and ChatQ can <b>reply in chat</b> if you allow it. Your Kick tokens stay in
+      this browser; the relay sees them in transit when you sign in and when they refresh, and is written never to
+      store or log them. Run your own relay (SELF-HOST.md) to take the third party out completely.</p>
+    <div class="grid">
+      <div class="field">
+        <label for="setSource">Chat source</label>
+        <select id="setSource"><option value="pusher">Public chat feed (no sign-in, read-only)</option><option value="relay">Kick sign-in (relay)</option></select>
+      </div>
+      <div class="field">
+        <label for="setRelayUrl">Relay URL (https://, the relay you trust)</label>
+        <input id="setRelayUrl" type="text" spellcheck="false" autocapitalize="off" maxlength="300" placeholder="https://your-relay.example.workers.dev">
+        <span class="err" id="setRelayUrlErr" aria-live="polite"></span>
+      </div>
+    </div>
+    <div class="toolbar" style="margin-top:10px">
+      <button id="signInBtn" type="button" class="btn primary">Sign in with Kick</button>
+      <button id="signOutBtn" type="button" class="btn small danger" hidden>Sign out</button>
+      <span class="hint" id="relayWho">Not signed in.</span>
+    </div>
+
+    <h3>Reply in chat</h3>
+    <div class="field check">
+      <input id="setReplies" type="checkbox">
+      <label for="setReplies">Reply in chat (ChatQ posts as your Kick account)</label>
+    </div>
+    <p class="hint" id="replyWhy"></p>
+    <div class="toolbar"><button id="allowRepliesBtn" type="button" class="btn small" hidden>Allow replies (asks Kick for chat:write)</button></div>
+    <p class="hint">When on, ChatQ answers a join with the viewer's place, answers <code>!pos</code>, and announces a pick
+      or a draw winner. At most 1 reply every 2 seconds (5 in a burst), at most 20 waiting; position replies are combined.
+      Replies are one line, at most 500 characters, and viewer text is cleaned so nobody can make ChatQ type a command.
+      Empty template = that reply is off. Placeholders: <code>{user}</code> <code>{pos}</code> <code>{count}</code> <code>{text}</code>.</p>
+    <div class="tplgrid">
+      <div class="field"><label for="tplJoined">After a join</label><input id="tplJoined" data-tpl="joined" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplAlready">Already in the queue (bare or repeated join)</label><input id="tplAlready" data-tpl="already" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplPos">Answer to !pos</label><input id="tplPos" data-tpl="pos" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplNotin">!pos from someone not in the queue</label><input id="tplNotin" data-tpl="notin" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplPicked">Pick random</label><input id="tplPicked" data-tpl="picked" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplWinner">Draw winner(s)</label><input id="tplWinner" data-tpl="winner" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplClosed">Join while the queue is closed</label><input id="tplClosed" data-tpl="closed" type="text" maxlength="300"></div>
+      <div class="field check"><input id="setReplyClosed" type="checkbox"><label for="setReplyClosed">Send the "closed" reply (off = say nothing while closed)</label></div>
+    </div>
+    <details style="margin-top:8px"><summary class="hint" style="cursor:pointer">Reply log</summary><ol id="replyLog" class="modlog" aria-label="Reply log"></ol></details>
+  </details>
+
   <details class="panel" id="settingsBox">
     <summary>Settings</summary>
     <div class="grid">
@@ -323,7 +416,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       </div>
       <span class="err" id="setModErr" aria-live="polite"></span>
     </div>
-    <p class="hint">Mod commands are OFF by default. ChatQ trusts the badges in Kick's chat feed, which it cannot verify, so treat them as a convenience, not security. They never post in chat.</p>
+    <p class="hint">Mod commands are OFF by default. With the public chat feed, ChatQ trusts badges it cannot verify, so treat them as a convenience, not security. With Kick sign-in the badges come from Kick's signed webhooks. Mod commands never post in chat.</p>
     <details>
       <summary class="hint" style="cursor:pointer">Chat feed diagnostics (badge shape)</summary>
       <p class="hint">Shape of the last chat message's sender (field names and types only, no values), and the badges ChatQ read. Use this to check the real Kick payload (TEST-CHECKLIST).</p>
@@ -346,7 +439,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
   </section>
 
   <footer>
-    <span id="footRole">ChatQ only listens while this page or the OBS overlay is open. It never posts in chat.</span>
+    <span id="footRole">ChatQ only listens while this page or the OBS overlay is open. It never posts in chat unless you sign in and turn on Reply in chat.</span>
     <br>ChatQ <span id="appVersion">v2.0.0</span> &middot; <a href="?selftest=1">Run self-test</a>
   </footer>
 </main>
@@ -374,6 +467,313 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
   <p><a href="./">Back to ChatQ</a></p>
 </section>
 
+<script id="chatq-replies">
+'use strict';
+/* =====================================================================
+ * REPLIES: pure logic for "Reply in chat" (no DOM, no network).
+ * Inlined into index.html as <script id="chatq-replies">; unit tested in Node.
+ *
+ * Safety rules implemented here (all of them apply to every reply):
+ *  - templates use only {user} {pos} {count} {text};
+ *  - viewer text echoed into a reply is neutralised: leading "!" "/" "\" "."
+ *    and "@" are removed from {text} and {user}, control characters and
+ *    newlines are stripped, so a viewer can never make the bot issue a command;
+ *  - the final message is one line, at most 500 characters, and never starts
+ *    with "!" or "/" (so even an odd template cannot issue a command);
+ *  - a marker (U+2060 WORD JOINER) is appended so ChatQ can recognise its own
+ *    messages; own messages are also recognised by message id and by text;
+ *  - the outbox is a token bucket (default: burst 5, then 1 per 2 s), holds at
+ *    most 20 replies (oldest dropped first), coalesces position replies (one
+ *    per viewer; several viewers are combined into one message), and pauses on
+ *    a 429 for the Retry-After time.
+ * ===================================================================== */
+(function (root) {
+  const MAX_CHARS = 500;
+  const MAX_TEMPLATE = 300;
+  const MARKER = '⁠';
+  const PLACEHOLDERS = ['user', 'pos', 'count', 'text'];
+  const DEFAULT_TEMPLATES = Object.freeze({
+    joined: "@{user} you're #{pos} in the queue",
+    already: "@{user} you're already #{pos} in the queue",
+    pos: "@{user} you're #{pos} of {count} in the queue",
+    notin: "@{user} you're not in the queue",
+    picked: "@{user} you're up!",
+    winner: 'Winner: @{user}',
+    closed: '@{user} the queue is closed right now'
+  });
+  const KINDS = Object.keys(DEFAULT_TEMPLATES);
+  // Position replies: rendered at SEND time with the current position, one per viewer, combinable.
+  const POSITION_KINDS = ['joined', 'already', 'pos'];
+
+  // C0/C1 controls, zero-width, line/paragraph separators, bidi overrides/isolates, BOM, and the marker itself.
+  const STRIP_RE = new RegExp('[' + [[0x00, 0x1F], [0x7F, 0x9F], [0x200B, 0x200F], [0x2028, 0x202E], [0x2060, 0x2069], [0xFEFF, 0xFEFF]]
+    .map(function (r) { return String.fromCharCode(r[0]) + '-' + String.fromCharCode(r[1]); }).join('') + ']', 'g');
+
+  function oneLine(s) {
+    return String(s == null ? '' : s).replace(STRIP_RE, ' ').replace(/\s+/g, ' ').trim();
+  }
+  function capChars(s, max) {
+    const cps = Array.from(s);
+    return cps.length > max ? cps.slice(0, max).join('') : s;
+  }
+  // Leading command characters are removed (repeatedly, with any spaces between them).
+  function stripLeadingCommand(s) {
+    let t = s;
+    for (let i = 0; i < 50; i++) {
+      const n = t.replace(/^[\s!/\\.]+/, '');
+      if (n === t) break;
+      t = n;
+    }
+    return t;
+  }
+  /** Viewer text echoed into a reply ({text}). */
+  function neutralizeText(s, max) {
+    let t = oneLine(s);
+    t = t.replace(/\[emote:\d+:([^\]]*)\]/g, function (m, name) { return name ? ' ' + name + ' ' : ' '; });
+    t = t.replace(/@/g, ''); // no mentions of third parties through echoed text
+    t = oneLine(t);
+    t = stripLeadingCommand(t);
+    return capChars(t, max == null ? 120 : max);
+  }
+  /** A username echoed into a reply ({user}). Kick names are [A-Za-z0-9_]; anything else is dropped. */
+  function neutralizeUser(s) {
+    const t = stripLeadingCommand(oneLine(s).replace(/@/g, ''));
+    const safe = t.replace(/[^A-Za-z0-9_\-.]/g, '');
+    return capChars(stripLeadingCommand(safe), 40);
+  }
+  /** Template set by the streamer: one line, capped, never starting with a command character. */
+  function sanitizeTemplate(t) {
+    return capChars(stripLeadingCommand(oneLine(t)), MAX_TEMPLATE);
+  }
+  function sanitizeTemplates(raw) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    const out = {};
+    KINDS.forEach(function (k) { out[k] = typeof r[k] === 'string' ? sanitizeTemplate(r[k]) : DEFAULT_TEMPLATES[k]; });
+    return out;
+  }
+  /** Fills {user} {pos} {count} {text}; unknown {words} are left as typed. */
+  function fill(tpl, vars) {
+    const v = vars || {};
+    return String(tpl).replace(/\{(user|pos|count|text)\}/g, function (m, k) {
+      if (k === 'user') {
+        // Several winners: "a, @b, @c" (each name neutralised on its own).
+        if (Array.isArray(v.users)) return v.users.slice(0, 20).map(neutralizeUser).filter(Boolean).join(', @');
+        return neutralizeUser(v.user);
+      }
+      if (k === 'text') return neutralizeText(v.text);
+      const n = Number(v[k]);
+      return Number.isFinite(n) ? String(Math.floor(n)) : '';
+    });
+  }
+  /** Final message: one line, <= 500 chars INCLUDING the marker, never a command. Returns null if empty. */
+  function finalize(msg) {
+    let t = stripLeadingCommand(oneLine(msg));
+    t = capChars(t, MAX_CHARS - 1).trim();
+    if (!t) return null;
+    return t + MARKER;
+  }
+  function render(tpl, vars) {
+    const t = sanitizeTemplate(tpl || '');
+    if (!t) return null;
+    return finalize(fill(t, vars));
+  }
+  /** Several position replies in one message: "@a #1, @b #4 (5 in the queue)". Returns {text, used}. */
+  function renderCombined(parts, count) {
+    const used = [];
+    let body = '';
+    const tail = ' (' + Math.max(0, Math.floor(Number(count) || 0)) + ' in the queue)';
+    for (let i = 0; i < parts.length; i++) {
+      const u = neutralizeUser(parts[i].user);
+      if (!u) { used.push(parts[i]); continue; } // nothing to say for this one: consume it
+      const piece = '@' + u + ' #' + Math.floor(Number(parts[i].pos) || 0);
+      const next = body ? body + ', ' + piece : piece;
+      if (Array.from(next + tail).length > MAX_CHARS - 1) break;
+      body = next; used.push(parts[i]);
+    }
+    return { text: body ? finalize(body + tail) : null, used: used };
+  }
+  function normalizeForCompare(s) { return oneLine(s).toLowerCase(); }
+
+  /**
+   * Recognises ChatQ's own messages so it never replies to itself:
+   *  1. the message id Kick returned for a send;
+   *  2. the marker at the end of the text (if Kick keeps it: UNVERIFIED);
+   *  3. a message from the broadcaster account whose text equals a recent send.
+   */
+  function createSelfGuard(opts) {
+    const o = opts || {};
+    const now = o.now || Date.now;
+    const ttl = o.ttlMs || 10 * 60 * 1000;
+    const ids = new Map();
+    const texts = [];
+    function prune() {
+      const t = now();
+      ids.forEach(function (at, id) { if (t - at > ttl) ids.delete(id); });
+      while (texts.length && (t - texts[0].at > ttl || texts.length > 100)) texts.shift();
+    }
+    return {
+      noteSent: function (text, id) {
+        prune();
+        if (typeof id === 'string' && id) ids.set(id, now());
+        if (typeof text === 'string') texts.push({ at: now(), t: normalizeForCompare(text) });
+      },
+      isOwn: function (ev) {
+        if (!ev) return false;
+        prune();
+        if (typeof ev.id === 'string' && ids.has(ev.id)) return true;
+        const text = typeof ev.text === 'string' ? ev.text : '';
+        if (text.indexOf(MARKER) !== -1) return true;
+        const fromBroadcaster = ev.badges && (Array.isArray(ev.badges) ? ev.badges.indexOf('broadcaster') !== -1 : ev.badges.broadcaster === true);
+        if (fromBroadcaster) {
+          const n = normalizeForCompare(text);
+          for (let i = 0; i < texts.length; i++) if (texts[i].t === n) return true;
+        }
+        return false;
+      },
+      get size() { return ids.size; }
+    };
+  }
+
+  /**
+   * Rate-limited outbox.
+   *   send(text) -> Promise<{messageId?}>   (rejects with {code, retryAfter?})
+   *   resolve(item) -> {pos, count} | null  current position for a position reply (null = not in queue: drop)
+   *   templates() -> current templates
+   * Items: {kind, user, text?, users?}. Position kinds are coalesced per viewer (newest wins).
+   */
+  function createOutbox(opts) {
+    const o = opts || {};
+    const now = o.now || Date.now;
+    const setT = o.setTimer || function (fn, ms) { return setTimeout(fn, ms); };
+    const clearT = o.clearTimer || function (h) { clearTimeout(h); };
+    const intervalMs = o.intervalMs || 2000;
+    const burst = o.burst || 5;
+    const cap = o.cap || 20;
+    const q = [];
+    let tokens = burst;
+    let last = now();
+    let pausedUntil = 0;
+    let inflight = false;
+    let timer = null;
+    let stopped = false;
+    const stats = { queued: 0, sent: 0, dropped: 0, coalesced: 0, failed: 0, skipped: 0 };
+    const log = [];
+    function note(kind, text) {
+      log.push({ at: now(), kind: kind, text: String(text || '').slice(0, 200) });
+      if (log.length > 30) log.shift();
+      if (o.onLog) { try { o.onLog(log[log.length - 1]); } catch (e) { /* ignore */ } }
+    }
+    function refill() {
+      const t = now();
+      tokens = Math.min(burst, tokens + (t - last) / intervalMs);
+      last = t;
+    }
+    function key(item) { return String(item.user || '').toLowerCase(); }
+    function push(item) {
+      if (stopped || !item || KINDS.indexOf(item.kind) === -1) return false;
+      if (POSITION_KINDS.indexOf(item.kind) !== -1) {
+        for (let i = 0; i < q.length; i++) {
+          if (POSITION_KINDS.indexOf(q[i].kind) !== -1 && key(q[i]) === key(item)) {
+            q.splice(i, 1); stats.coalesced++; break; // newest position reply for this viewer wins
+          }
+        }
+      }
+      q.push(item); stats.queued++;
+      while (q.length > cap) { const d = q.shift(); stats.dropped++; note('dropped', d.kind + ' ' + (d.user || '')); }
+      pump();
+      return true;
+    }
+    function build() {
+      // Returns {text, items} for the next message, or null when nothing sendable is queued.
+      const tpls = o.templates ? o.templates() : DEFAULT_TEMPLATES;
+      while (q.length) {
+        const first = q[0];
+        if (POSITION_KINDS.indexOf(first.kind) === -1) {
+          q.shift();
+          const vars = { user: first.user, text: first.text, count: first.count, pos: first.pos };
+          if (Array.isArray(first.users)) vars.users = first.users;
+          const text = render(tpls[first.kind], vars);
+          if (text) return { text: text, items: [first] };
+          stats.skipped++; continue;
+        }
+        // Position replies: resolve now; combine every queued position reply that is still valid.
+        const group = [];
+        for (let i = 0; i < q.length; i++) if (POSITION_KINDS.indexOf(q[i].kind) !== -1) group.push(q[i]);
+        const live = [];
+        group.forEach(function (it) {
+          const r = o.resolve ? o.resolve(it) : null;
+          if (r && r.pos > 0) live.push({ item: it, user: it.user, pos: r.pos, count: r.count });
+          else { q.splice(q.indexOf(it), 1); stats.skipped++; }
+        });
+        if (!live.length) continue;
+        if (live.length === 1) {
+          const one = live[0];
+          q.splice(q.indexOf(one.item), 1);
+          const text = render(tpls[one.item.kind], { user: one.user, pos: one.pos, count: one.count, text: one.item.text });
+          if (text) return { text: text, items: [one.item] };
+          stats.skipped++; continue;
+        }
+        const comb = renderCombined(live, live[0].count);
+        comb.used.forEach(function (p) { q.splice(q.indexOf(p.item), 1); });
+        if (comb.text) { stats.coalesced += comb.used.length - 1; return { text: comb.text, items: comb.used.map(function (p) { return p.item; }) }; }
+      }
+      return null;
+    }
+    function schedule(ms) {
+      if (timer !== null || stopped) return;
+      timer = setT(function () { timer = null; pump(); }, Math.max(10, Math.ceil(ms)));
+    }
+    function pump() {
+      if (stopped || inflight || !q.length) return;
+      const t = now();
+      if (t < pausedUntil) { schedule(pausedUntil - t); return; }
+      refill();
+      if (tokens < 1) { schedule((1 - tokens) * intervalMs); return; }
+      const msg = build();
+      if (!msg) return;
+      tokens -= 1;
+      inflight = true;
+      let p;
+      try { p = Promise.resolve(o.send(msg.text)); } catch (e) { p = Promise.reject(e); }
+      p.then(function (res) {
+        stats.sent++;
+        if (o.onSent) { try { o.onSent(msg.text, res && res.messageId ? res.messageId : null); } catch (e) { /* ignore */ } }
+        note('sent', msg.text);
+      }, function (e) {
+        stats.failed++;
+        const code = e && e.code ? e.code : 'send_failed';
+        if (code === 'rate_limited') {
+          const ra = Number(e.retryAfter);
+          pausedUntil = now() + (Number.isFinite(ra) && ra > 0 ? Math.min(ra, 300) * 1000 : 10000);
+          tokens = 0;
+        }
+        note('failed', code + ': ' + msg.text);
+        if (o.onError) { try { o.onError(code, e); } catch (x) { /* ignore */ } }
+      }).then(function () {
+        inflight = false;
+        pump();
+      });
+    }
+    return {
+      push: push,
+      stop: function () { stopped = true; q.length = 0; if (timer !== null) { clearT(timer); timer = null; } },
+      start: function () { stopped = false; },
+      clear: function () { q.length = 0; },
+      get size() { return q.length; },
+      get stats() { return Object.assign({}, stats); },
+      get log() { return log.slice(); },
+      get stopped() { return stopped; }
+    };
+  }
+
+  root.ChatQReplies = Object.freeze({
+    MAX_CHARS: MAX_CHARS, MARKER: MARKER, PLACEHOLDERS: PLACEHOLDERS, DEFAULT_TEMPLATES: DEFAULT_TEMPLATES, KINDS: KINDS,
+    POSITION_KINDS: POSITION_KINDS, oneLine: oneLine, neutralizeText: neutralizeText, neutralizeUser: neutralizeUser,
+    sanitizeTemplate: sanitizeTemplate, sanitizeTemplates: sanitizeTemplates, fill: fill, finalize: finalize, render: render,
+    renderCombined: renderCombined, createSelfGuard: createSelfGuard, createOutbox: createOutbox
+  });
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
 <script id="chatq-core">
 'use strict';
 /* =====================================================================
@@ -398,7 +798,9 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       v: SCHEMA, channel: '', command: '!q', open: true, maxEntries: MAX_ENTRIES_CAP, textMode: true,
       overlayCount: 8, theme: 'dark', title: 'Queue', key: '', roomId: '', connected: false, urlSig: '',
       // new in v2
-      keyUrl: '', modCommands: false, drawCount: 1, drawExclude: true, bannerSecs: 60
+      keyUrl: '', modCommands: false, drawCount: 1, drawExclude: true, bannerSecs: 60,
+      // new in v3: optional "Sign in with Kick" relay and replies (replies are always OFF by default)
+      chatSource: 'pusher', relayUrl: '', replies: false, replyTpl: null, replyClosed: false
     };
     // Mod command words are fixed (the "!" prefix is the same as the join command's, which always starts with "!").
     const MOD_WORDS = ['next', 'clear', 'open', 'close', 'draw'];
@@ -466,6 +868,19 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       return u.href;
     }
     function keyUrlOrigin(input) { const h = normalizeKeyUrl(input); return h ? new URL(h).origin : null; }
+    // Relay URL (v3): an origin only. https:// for any host; http:// only for loopback (local testing).
+    // Returns the origin ("https://relay.example") or null.
+    function normalizeRelayUrl(input) {
+      const s = String(input == null ? '' : input).trim();
+      if (!s || s.length > 300 || /[\s#?]/.test(s)) return null;
+      let u;
+      try { u = new URL(s); } catch (e) { return null; }
+      if (u.username || u.password || !u.hostname) return null;
+      if (u.pathname !== '/' && u.pathname !== '') return null;
+      const loop = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+      if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loop)) return null;
+      return u.origin;
+    }
     // A join command spelled like a mod command ("!draw") would be ambiguous, so the two cannot be combined.
     function modCollision(command) { return MOD_WORDS.indexOf(String(command || '').slice(1).toLowerCase()) !== -1; }
 
@@ -490,6 +905,12 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       s.drawCount = clampInt(r.drawCount, 1, DRAW_MAX_WINNERS, DEFAULT_SETTINGS.drawCount);
       if (typeof r.drawExclude === 'boolean') s.drawExclude = r.drawExclude;
       s.bannerSecs = clampInt(r.bannerSecs, 0, 3600, DEFAULT_SETTINGS.bannerSecs);
+      s.chatSource = r.chatSource === 'relay' ? 'relay' : 'pusher';
+      if (typeof r.relayUrl === 'string') s.relayUrl = normalizeRelayUrl(r.relayUrl) || '';
+      s.replies = r.replies === true;
+      s.replyClosed = r.replyClosed === true;
+      const R = root.ChatQReplies;
+      s.replyTpl = R ? R.sanitizeTemplates(r.replyTpl) : null;
       return s;
     }
 
@@ -903,7 +1324,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       formatAgo: formatAgo, genId: genId,
       // v2
       SCHEMA: SCHEMA, UNREADABLE: UNREADABLE, MOD_WORDS: MOD_WORDS, normalizeKeyUrl: normalizeKeyUrl, keyUrlOrigin: keyUrlOrigin,
-      modCollision: modCollision, sanitizeBadges: sanitizeBadges, sanitizeEntry: sanitizeEntry, markSeen: markSeen, clearOpen: clearOpen,
+      normalizeRelayUrl: normalizeRelayUrl, modCollision: modCollision, sanitizeBadges: sanitizeBadges, sanitizeEntry: sanitizeEntry, markSeen: markSeen, clearOpen: clearOpen,
       migrate: migrate, canonicalUser: canonicalUser, canonicalList: canonicalList, acceptU32: acceptU32, rejectionIndex: rejectionIndex,
       drawMessage: drawMessage, drawWinners: drawWinners, drawPool: drawPool, previousWinners: previousWinners, seedHex: seedHex,
       sanitizeDraws: sanitizeDraws, addDrawRecord: addDrawRecord, csvCell: csvCell, toCsv: toCsv, entriesCsv: entriesCsv, drawsCsv: drawsCsv,
@@ -913,313 +1334,6 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
   })();
   Core.CONST = Object.freeze({ MAX_TEXT: MAX_TEXT, MAX_ENTRIES_CAP: MAX_ENTRIES_CAP, SCHEMA: SCHEMA, DRAW_MAX_WINNERS: DRAW_MAX_WINNERS, DRAW_USERS_KEEP: DRAW_USERS_KEEP });
   root.ChatQueueCore = Core;
-})(typeof window !== 'undefined' ? window : globalThis);
-</script>
-<script id="chatq-replies">
-'use strict';
-/* =====================================================================
- * REPLIES: pure logic for "Reply in chat" (no DOM, no network).
- * Inlined into index.html as <script id="chatq-replies">; unit tested in Node.
- *
- * Safety rules implemented here (all of them apply to every reply):
- *  - templates use only {user} {pos} {count} {text};
- *  - viewer text echoed into a reply is neutralised: leading "!" "/" "\" "."
- *    and "@" are removed from {text} and {user}, control characters and
- *    newlines are stripped, so a viewer can never make the bot issue a command;
- *  - the final message is one line, at most 500 characters, and never starts
- *    with "!" or "/" (so even an odd template cannot issue a command);
- *  - a marker (U+2060 WORD JOINER) is appended so ChatQ can recognise its own
- *    messages; own messages are also recognised by message id and by text;
- *  - the outbox is a token bucket (default: burst 5, then 1 per 2 s), holds at
- *    most 20 replies (oldest dropped first), coalesces position replies (one
- *    per viewer; several viewers are combined into one message), and pauses on
- *    a 429 for the Retry-After time.
- * ===================================================================== */
-(function (root) {
-  const MAX_CHARS = 500;
-  const MAX_TEMPLATE = 300;
-  const MARKER = '⁠';
-  const PLACEHOLDERS = ['user', 'pos', 'count', 'text'];
-  const DEFAULT_TEMPLATES = Object.freeze({
-    joined: "@{user} you're #{pos} in the queue",
-    already: "@{user} you're already #{pos} in the queue",
-    pos: "@{user} you're #{pos} of {count} in the queue",
-    notin: "@{user} you're not in the queue",
-    picked: "@{user} you're up!",
-    winner: 'Winner: @{user}',
-    closed: '@{user} the queue is closed right now'
-  });
-  const KINDS = Object.keys(DEFAULT_TEMPLATES);
-  // Position replies: rendered at SEND time with the current position, one per viewer, combinable.
-  const POSITION_KINDS = ['joined', 'already', 'pos'];
-
-  // C0/C1 controls, zero-width, line/paragraph separators, bidi overrides/isolates, BOM, and the marker itself.
-  const STRIP_RE = new RegExp('[' + [[0x00, 0x1F], [0x7F, 0x9F], [0x200B, 0x200F], [0x2028, 0x202E], [0x2060, 0x2069], [0xFEFF, 0xFEFF]]
-    .map(function (r) { return String.fromCharCode(r[0]) + '-' + String.fromCharCode(r[1]); }).join('') + ']', 'g');
-
-  function oneLine(s) {
-    return String(s == null ? '' : s).replace(STRIP_RE, ' ').replace(/\s+/g, ' ').trim();
-  }
-  function capChars(s, max) {
-    const cps = Array.from(s);
-    return cps.length > max ? cps.slice(0, max).join('') : s;
-  }
-  // Leading command characters are removed (repeatedly, with any spaces between them).
-  function stripLeadingCommand(s) {
-    let t = s;
-    for (let i = 0; i < 50; i++) {
-      const n = t.replace(/^[\s!/\\.]+/, '');
-      if (n === t) break;
-      t = n;
-    }
-    return t;
-  }
-  /** Viewer text echoed into a reply ({text}). */
-  function neutralizeText(s, max) {
-    let t = oneLine(s);
-    t = t.replace(/\[emote:\d+:([^\]]*)\]/g, function (m, name) { return name ? ' ' + name + ' ' : ' '; });
-    t = t.replace(/@/g, ''); // no mentions of third parties through echoed text
-    t = oneLine(t);
-    t = stripLeadingCommand(t);
-    return capChars(t, max == null ? 120 : max);
-  }
-  /** A username echoed into a reply ({user}). Kick names are [A-Za-z0-9_]; anything else is dropped. */
-  function neutralizeUser(s) {
-    const t = stripLeadingCommand(oneLine(s).replace(/@/g, ''));
-    const safe = t.replace(/[^A-Za-z0-9_\-.]/g, '');
-    return capChars(stripLeadingCommand(safe), 40);
-  }
-  /** Template set by the streamer: one line, capped, never starting with a command character. */
-  function sanitizeTemplate(t) {
-    return capChars(stripLeadingCommand(oneLine(t)), MAX_TEMPLATE);
-  }
-  function sanitizeTemplates(raw) {
-    const r = raw && typeof raw === 'object' ? raw : {};
-    const out = {};
-    KINDS.forEach(function (k) { out[k] = typeof r[k] === 'string' ? sanitizeTemplate(r[k]) : DEFAULT_TEMPLATES[k]; });
-    return out;
-  }
-  /** Fills {user} {pos} {count} {text}; unknown {words} are left as typed. */
-  function fill(tpl, vars) {
-    const v = vars || {};
-    return String(tpl).replace(/\{(user|pos|count|text)\}/g, function (m, k) {
-      if (k === 'user') {
-        // Several winners: "a, @b, @c" (each name neutralised on its own).
-        if (Array.isArray(v.users)) return v.users.slice(0, 20).map(neutralizeUser).filter(Boolean).join(', @');
-        return neutralizeUser(v.user);
-      }
-      if (k === 'text') return neutralizeText(v.text);
-      const n = Number(v[k]);
-      return Number.isFinite(n) ? String(Math.floor(n)) : '';
-    });
-  }
-  /** Final message: one line, <= 500 chars INCLUDING the marker, never a command. Returns null if empty. */
-  function finalize(msg) {
-    let t = stripLeadingCommand(oneLine(msg));
-    t = capChars(t, MAX_CHARS - 1).trim();
-    if (!t) return null;
-    return t + MARKER;
-  }
-  function render(tpl, vars) {
-    const t = sanitizeTemplate(tpl || '');
-    if (!t) return null;
-    return finalize(fill(t, vars));
-  }
-  /** Several position replies in one message: "@a #1, @b #4 (5 in the queue)". Returns {text, used}. */
-  function renderCombined(parts, count) {
-    const used = [];
-    let body = '';
-    const tail = ' (' + Math.max(0, Math.floor(Number(count) || 0)) + ' in the queue)';
-    for (let i = 0; i < parts.length; i++) {
-      const u = neutralizeUser(parts[i].user);
-      if (!u) { used.push(parts[i]); continue; } // nothing to say for this one: consume it
-      const piece = '@' + u + ' #' + Math.floor(Number(parts[i].pos) || 0);
-      const next = body ? body + ', ' + piece : piece;
-      if (Array.from(next + tail).length > MAX_CHARS - 1) break;
-      body = next; used.push(parts[i]);
-    }
-    return { text: body ? finalize(body + tail) : null, used: used };
-  }
-  function normalizeForCompare(s) { return oneLine(s).toLowerCase(); }
-
-  /**
-   * Recognises ChatQ's own messages so it never replies to itself:
-   *  1. the message id Kick returned for a send;
-   *  2. the marker at the end of the text (if Kick keeps it: UNVERIFIED);
-   *  3. a message from the broadcaster account whose text equals a recent send.
-   */
-  function createSelfGuard(opts) {
-    const o = opts || {};
-    const now = o.now || Date.now;
-    const ttl = o.ttlMs || 10 * 60 * 1000;
-    const ids = new Map();
-    const texts = [];
-    function prune() {
-      const t = now();
-      ids.forEach(function (at, id) { if (t - at > ttl) ids.delete(id); });
-      while (texts.length && (t - texts[0].at > ttl || texts.length > 100)) texts.shift();
-    }
-    return {
-      noteSent: function (text, id) {
-        prune();
-        if (typeof id === 'string' && id) ids.set(id, now());
-        if (typeof text === 'string') texts.push({ at: now(), t: normalizeForCompare(text) });
-      },
-      isOwn: function (ev) {
-        if (!ev) return false;
-        prune();
-        if (typeof ev.id === 'string' && ids.has(ev.id)) return true;
-        const text = typeof ev.text === 'string' ? ev.text : '';
-        if (text.indexOf(MARKER) !== -1) return true;
-        const fromBroadcaster = ev.badges && (Array.isArray(ev.badges) ? ev.badges.indexOf('broadcaster') !== -1 : ev.badges.broadcaster === true);
-        if (fromBroadcaster) {
-          const n = normalizeForCompare(text);
-          for (let i = 0; i < texts.length; i++) if (texts[i].t === n) return true;
-        }
-        return false;
-      },
-      get size() { return ids.size; }
-    };
-  }
-
-  /**
-   * Rate-limited outbox.
-   *   send(text) -> Promise<{messageId?}>   (rejects with {code, retryAfter?})
-   *   resolve(item) -> {pos, count} | null  current position for a position reply (null = not in queue: drop)
-   *   templates() -> current templates
-   * Items: {kind, user, text?, users?}. Position kinds are coalesced per viewer (newest wins).
-   */
-  function createOutbox(opts) {
-    const o = opts || {};
-    const now = o.now || Date.now;
-    const setT = o.setTimer || function (fn, ms) { return setTimeout(fn, ms); };
-    const clearT = o.clearTimer || function (h) { clearTimeout(h); };
-    const intervalMs = o.intervalMs || 2000;
-    const burst = o.burst || 5;
-    const cap = o.cap || 20;
-    const q = [];
-    let tokens = burst;
-    let last = now();
-    let pausedUntil = 0;
-    let inflight = false;
-    let timer = null;
-    let stopped = false;
-    const stats = { queued: 0, sent: 0, dropped: 0, coalesced: 0, failed: 0, skipped: 0 };
-    const log = [];
-    function note(kind, text) {
-      log.push({ at: now(), kind: kind, text: String(text || '').slice(0, 200) });
-      if (log.length > 30) log.shift();
-      if (o.onLog) { try { o.onLog(log[log.length - 1]); } catch (e) { /* ignore */ } }
-    }
-    function refill() {
-      const t = now();
-      tokens = Math.min(burst, tokens + (t - last) / intervalMs);
-      last = t;
-    }
-    function key(item) { return String(item.user || '').toLowerCase(); }
-    function push(item) {
-      if (stopped || !item || KINDS.indexOf(item.kind) === -1) return false;
-      if (POSITION_KINDS.indexOf(item.kind) !== -1) {
-        for (let i = 0; i < q.length; i++) {
-          if (POSITION_KINDS.indexOf(q[i].kind) !== -1 && key(q[i]) === key(item)) {
-            q.splice(i, 1); stats.coalesced++; break; // newest position reply for this viewer wins
-          }
-        }
-      }
-      q.push(item); stats.queued++;
-      while (q.length > cap) { const d = q.shift(); stats.dropped++; note('dropped', d.kind + ' ' + (d.user || '')); }
-      pump();
-      return true;
-    }
-    function build() {
-      // Returns {text, items} for the next message, or null when nothing sendable is queued.
-      const tpls = o.templates ? o.templates() : DEFAULT_TEMPLATES;
-      while (q.length) {
-        const first = q[0];
-        if (POSITION_KINDS.indexOf(first.kind) === -1) {
-          q.shift();
-          const vars = { user: first.user, text: first.text, count: first.count, pos: first.pos };
-          if (Array.isArray(first.users)) vars.users = first.users;
-          const text = render(tpls[first.kind], vars);
-          if (text) return { text: text, items: [first] };
-          stats.skipped++; continue;
-        }
-        // Position replies: resolve now; combine every queued position reply that is still valid.
-        const group = [];
-        for (let i = 0; i < q.length; i++) if (POSITION_KINDS.indexOf(q[i].kind) !== -1) group.push(q[i]);
-        const live = [];
-        group.forEach(function (it) {
-          const r = o.resolve ? o.resolve(it) : null;
-          if (r && r.pos > 0) live.push({ item: it, user: it.user, pos: r.pos, count: r.count });
-          else { q.splice(q.indexOf(it), 1); stats.skipped++; }
-        });
-        if (!live.length) continue;
-        if (live.length === 1) {
-          const one = live[0];
-          q.splice(q.indexOf(one.item), 1);
-          const text = render(tpls[one.item.kind], { user: one.user, pos: one.pos, count: one.count, text: one.item.text });
-          if (text) return { text: text, items: [one.item] };
-          stats.skipped++; continue;
-        }
-        const comb = renderCombined(live, live[0].count);
-        comb.used.forEach(function (p) { q.splice(q.indexOf(p.item), 1); });
-        if (comb.text) { stats.coalesced += comb.used.length - 1; return { text: comb.text, items: comb.used.map(function (p) { return p.item; }) }; }
-      }
-      return null;
-    }
-    function schedule(ms) {
-      if (timer !== null || stopped) return;
-      timer = setT(function () { timer = null; pump(); }, Math.max(10, Math.ceil(ms)));
-    }
-    function pump() {
-      if (stopped || inflight || !q.length) return;
-      const t = now();
-      if (t < pausedUntil) { schedule(pausedUntil - t); return; }
-      refill();
-      if (tokens < 1) { schedule((1 - tokens) * intervalMs); return; }
-      const msg = build();
-      if (!msg) return;
-      tokens -= 1;
-      inflight = true;
-      let p;
-      try { p = Promise.resolve(o.send(msg.text)); } catch (e) { p = Promise.reject(e); }
-      p.then(function (res) {
-        stats.sent++;
-        if (o.onSent) { try { o.onSent(msg.text, res && res.messageId ? res.messageId : null); } catch (e) { /* ignore */ } }
-        note('sent', msg.text);
-      }, function (e) {
-        stats.failed++;
-        const code = e && e.code ? e.code : 'send_failed';
-        if (code === 'rate_limited') {
-          const ra = Number(e.retryAfter);
-          pausedUntil = now() + (Number.isFinite(ra) && ra > 0 ? Math.min(ra, 300) * 1000 : 10000);
-          tokens = 0;
-        }
-        note('failed', code + ': ' + msg.text);
-        if (o.onError) { try { o.onError(code, e); } catch (x) { /* ignore */ } }
-      }).then(function () {
-        inflight = false;
-        pump();
-      });
-    }
-    return {
-      push: push,
-      stop: function () { stopped = true; q.length = 0; if (timer !== null) { clearT(timer); timer = null; } },
-      start: function () { stopped = false; },
-      clear: function () { q.length = 0; },
-      get size() { return q.length; },
-      get stats() { return Object.assign({}, stats); },
-      get log() { return log.slice(); },
-      get stopped() { return stopped; }
-    };
-  }
-
-  root.ChatQReplies = Object.freeze({
-    MAX_CHARS: MAX_CHARS, MARKER: MARKER, PLACEHOLDERS: PLACEHOLDERS, DEFAULT_TEMPLATES: DEFAULT_TEMPLATES, KINDS: KINDS,
-    POSITION_KINDS: POSITION_KINDS, oneLine: oneLine, neutralizeText: neutralizeText, neutralizeUser: neutralizeUser,
-    sanitizeTemplate: sanitizeTemplate, sanitizeTemplates: sanitizeTemplates, fill: fill, finalize: finalize, render: render,
-    renderCombined: renderCombined, createSelfGuard: createSelfGuard, createOutbox: createOutbox
-  });
 })(typeof window !== 'undefined' ? window : globalThis);
 </script>
 <script id="kick-relay-client">
@@ -1629,6 +1743,9 @@ class KickRelaySource {
     url.searchParams.set(A.state, state);
     this._setStatus('signingin');
     if (opts.redirect === false) return url.toString();
+    // ChatQ: leaving for Kick's consent page is not "closing": keep the chat subscription
+    // (the page comes straight back and would otherwise race its own unsubscribe).
+    this._leavingForSignIn = true;
     this._navigate(url.toString());
     return url.toString();
   }
@@ -1871,6 +1988,7 @@ class KickRelaySource {
   _unsubscribeKeepalive() {
     // Best effort on page close so idle streamers cost nothing (proxy mode only).
     const rec = this._load();
+    if (this._leavingForSignIn) return;
     if (!rec || this._intentional || (this.mode === 'direct') || (this._cfg && this._cfg.subscribe_mode === 'direct' && this.mode === 'auto')) return;
     try {
       this._fetch(`${this.workerUrl}/unsubscribe`, { method: 'POST', keepalive: true, cache: 'no-store', credentials: 'omit', headers: { authorization: `Bearer ${rec.access}`, 'content-type': 'application/json' }, body: '{"closing":true}' });
@@ -1969,6 +2087,13 @@ class KickRelaySource {
       } else if (m.t === 'err') {
         const code = typeof m.code === 'string' ? m.code : 'error';
         if (code === 'auth_failed') this._needRefresh = true;
+        if ((code === 'token_expired' || code === 'evicted') && this._ws === ws) {
+          // ChatQ (review fix M4 / M2): the relay is closing this socket. Do not wait for the close
+          // frame (it can arrive late): drop it and reconnect now, with a fresh token after expiry.
+          this._stopSocket();
+          if (code === 'token_expired') { this._needRefresh = true; this._attempts = 0; this._scheduleReconnect('token_expired', 50); }
+          else this._scheduleReconnect('evicted');
+        }
         const msgs = { overflow: 'Chat is arriving faster than the relay forwards it; some messages were skipped.', too_many_sockets: 'Too many open tabs for this channel.', token_expired: 'Sign-in token expired; reconnecting with a fresh one.', evicted: 'The relay closed a waiting connection; reconnecting.' };
         this._error(code, msgs[code] || code);
       }
@@ -2449,6 +2574,99 @@ root.KickRelay = Object.freeze({
   }
 
   /* =====================================================================
+   * KICK SIGN-IN SOURCE (v3, optional). Same shape as createKickSource:
+   * connect(opts) / disconnect() / target, and the same events. Chat comes from
+   * the relay WebSocket (Kick's signed chat.message.sent webhooks), so the badges
+   * are Kick's own. Uses window.KickRelay (inlined above). Also exposes sign-in,
+   * sign-out and send for the reply engine.
+   * ===================================================================== */
+  function isLoopbackHost(h) { return h === '127.0.0.1' || h === 'localhost' || h === '[::1]'; }
+  function relayBadgeTypes(b) {
+    const out = [];
+    if (!b || typeof b !== 'object') return out;
+    if (b.broadcaster === true) out.push('broadcaster');
+    if (b.moderator === true) out.push('moderator');
+    if (b.subscriber === true) out.push('subscriber');
+    return out;
+  }
+  function createRelaySource(onEvent) {
+    let client = null, clientUrl = '', target = null, run = 0, msgCount = 0;
+    function emit(ev) { try { onEvent(ev); } catch (e) { console.error(e); } }
+    function status(step, state, detail) { emit({ type: 'status', step: step, state: state, detail: detail || '' }); }
+    function getClient(url) {
+      const origin = Core.normalizeRelayUrl(url);
+      if (!origin || typeof window.KickRelay !== 'object') return null;
+      if (client && clientUrl === origin) return client;
+      if (client) { const old = client; old.disconnect().catch(function () {}); }
+      clientUrl = origin;
+      const testing = isLoopbackHost(location.hostname) && isLoopbackHost(new URL(origin).hostname);
+      client = window.KickRelay.create({ workerUrl: origin, mode: 'proxy', allowTestHosts: testing });
+      client.on('chat', onChat).on('status', onStatus).on('error', onError);
+      return client;
+    }
+    function onChat(n) {
+      if (!target) return;
+      msgCount++;
+      emit({ type: 'count', n: msgCount });
+      const badges = relayBadgeTypes(n.badges);
+      emit({ type: 'diag', shape: Core.describeShape({ badges: n.badges }, 3) + ' (from Kick sign-in)', badges: badges });
+      emit({ type: 'message', platform: 'kick', via: 'relay', user: String(n.user || '(unknown)'), text: String(n.text || ''),
+        id: n.id ? String(n.id) : null, ts: Number.isFinite(n.ts) ? n.ts : Date.now(), badges: badges, verifiedBadges: true });
+    }
+    function onStatus(e) {
+      const st = e && e.status;
+      if (st === 'connected') { status('socket', 'ok', 'relay connected'); status('sub', 'ok', 'Kick webhooks'); emit({ type: 'subscribed' }); }
+      else if (st === 'reconnecting') { status('sub', 'idle'); status('socket', 'pending', 'reconnecting' + (e.detail && e.detail.delayMs ? ' in ' + Math.round(e.detail.delayMs / 1000) + 's' : '')); }
+      else if (st === 'subscribed') status('sub', 'pending', 'subscribed, opening socket');
+      else if (st === 'signedout') { status('lookup', 'error', 'signed out'); status('socket', 'idle'); status('sub', 'idle'); }
+      else if (st === 'error') status('socket', 'error', String(e.detail || 'error'));
+      emit({ type: 'relay' });
+    }
+    function onError(e) {
+      if (!e || !e.code) return;
+      if (e.code === 'overflow') emit({ type: 'notice', code: 'relayov', level: 'warn', text: e.message });
+      else if (e.code === 'rate_limited') emit({ type: 'notice', code: 'relayrl', level: 'warn', text: 'Kick or the relay is rate limiting. ChatQ waits and retries.' });
+      else if (e.code !== 'token_expired' && e.code !== 'evicted') emit({ type: 'notice', code: 'relay', level: 'bad', text: 'Kick sign-in: ' + Core.cleanText(e.message || e.code, 200) });
+      emit({ type: 'relay' });
+    }
+    function connect(opts) {
+      const mine = ++run;
+      target = opts; msgCount = 0;
+      emit({ type: 'count', n: 0 });
+      status('sub', 'idle'); status('socket', 'idle');
+      const c = getClient(opts.relayUrl);
+      if (!c) { status('lookup', 'error', 'no relay'); return; }
+      const sess = c.session();
+      if (!sess) { status('lookup', 'error', 'not signed in'); return; }
+      status('lookup', 'ok', 'signed in as ' + Core.cleanText(sess.user.name || sess.user.slug || '?', 40));
+      status('socket', 'pending', 'connecting to relay');
+      c.connect(sess.user.slug || undefined).then(function () {
+        if (mine !== run) return;
+        emit({ type: 'relay' });
+      }, function (e) {
+        if (mine !== run) return;
+        status('socket', 'error', e && e.code ? e.code : 'failed');
+        emit({ type: 'notice', code: 'conn', level: 'bad', text: 'Kick sign-in: could not connect (' + Core.cleanText(e && (e.message || e.code) || 'error', 160) + ').' });
+        emit({ type: 'relay' });
+      });
+    }
+    function disconnect() {
+      ++run; target = null;
+      if (client) client.disconnect().catch(function () {});
+      status('lookup', 'idle'); status('socket', 'idle'); status('sub', 'idle');
+    }
+    return {
+      connect: connect, disconnect: disconnect,
+      get target() { return target; },
+      client: function (url) { return getClient(url); },
+      send: function (text) {
+        if (!client || !target) return Promise.reject(Object.assign(new Error('not connected'), { code: 'not_connected' }));
+        return client.send(text);
+      }
+    };
+  }
+
+  /* =====================================================================
    * APP
    * ===================================================================== */
   const P = new URLSearchParams(location.search);
@@ -2480,7 +2698,14 @@ root.KickRelay = Object.freeze({
   };
   const seenLocal = new Set();
   const modRate = {};
-  let source = null;
+  let source = null;          // the active chat source (public feed or Kick sign-in)
+  let pusherSource = null;
+  let relaySource = null;
+  const R = window.ChatQReplies;
+  const POS_COMMAND = '!pos';
+  // Relay/sign-in state shown in the UI (and sent to the OBS controls dock).
+  S.relay = { configured: false, signedIn: false, name: '', slug: '', canSend: false, reason: 'signedout', connected: false };
+  S.replyLog = [];
   let bc = null;
   let lastTargetSig = '';
   let drawBusy = false;
@@ -2551,7 +2776,14 @@ root.KickRelay = Object.freeze({
       case 'remove': mutate(function (s) { Core.removeEntry(s.queue, String(cmd.id)); }); break;
       case 'clearAll': mutate(function (s) { Core.clearAll(s.queue); }); break;
       case 'clearDone': mutate(function (s) { Core.clearDone(s.queue); }); break;
-      case 'pick': mutate(function (s) { Core.setPicked(s.queue, cmd.id == null ? null : String(cmd.id)); }); break;
+      case 'pick': {
+        const ok = mutate(function (s) { return Core.setPicked(s.queue, cmd.id == null ? null : String(cmd.id)); });
+        if (ok && cmd.announce === true && cmd.id != null) {
+          const picked = S.queue.entries.find(function (x) { return x.id === String(cmd.id); });
+          if (picked) queueReply({ kind: 'picked', user: picked.user });
+        }
+        break;
+      }
       case 'open': mutate(function (s) { s.settings.open = !!cmd.value; }); break;
       case 'add':
         mutate(function (s) { Core.addEntry(s.queue, s.settings, { user: cmd.user, text: cmd.text, id: cmd.id, manual: true }, now); });
@@ -2561,7 +2793,7 @@ root.KickRelay = Object.freeze({
         mutate(function (s) {
           const merged = Object.assign({}, s.settings);
           ['command', 'maxEntries', 'textMode', 'overlayCount', 'theme', 'title', 'key', 'roomId', 'channel',
-            'keyUrl', 'modCommands', 'drawCount', 'drawExclude', 'bannerSecs'].forEach(function (k) {
+            'keyUrl', 'modCommands', 'drawCount', 'drawExclude', 'bannerSecs', 'chatSource', 'relayUrl', 'replies', 'replyTpl', 'replyClosed'].forEach(function (k) {
             if (Object.prototype.hasOwnProperty.call(patch, k)) merged[k] = patch[k];
           });
           // reject a join command that collides with a mod command while mod commands are on
@@ -2572,6 +2804,7 @@ root.KickRelay = Object.freeze({
           s.settings = Core.sanitizeSettings(merged);
         });
         syncConnection();
+        refreshRelayInfo();
         break;
       }
       case 'draw': runDraw('streamer'); break;
@@ -2600,24 +2833,47 @@ root.KickRelay = Object.freeze({
 
   // Make the live connection match settings (channel/room/key + connected flag). Called after any change,
   // including changes made in another tab, so every tab in the same browser converges.
-  function syncConnection(force) {
-    if (!isHost || !source) return;
+  // v3: which source to use. Kick sign-in only when it is selected, the relay origin is allowed by this
+  // page's CSP, and this browser holds a session for that relay; otherwise the public feed (read-only).
+  function relayUsable() {
     const st = S.settings;
-    const want = st.connected && (st.channel || st.roomId);
+    if (st.chatSource !== 'relay' || !st.relayUrl || !relaySource) return { ok: false, why: 'off' };
+    if ((window.__chatqRelayOrigins || []).indexOf(st.relayUrl) === -1) return { ok: false, why: 'reload' };
+    const c = relaySource.client(st.relayUrl);
+    if (!c || !c.session()) return { ok: false, why: 'signedout' };
+    return { ok: true, why: '', session: c.session() };
+  }
+  function syncConnection(force) {
+    if (!isHost || !pusherSource) return;
+    const st = S.settings;
+    const ru = relayUsable();
+    const useRelay = ru.ok;
+    const want = st.connected && (useRelay || st.channel || st.roomId);
+    const nextSource = useRelay ? relaySource : pusherSource;
+    const other = useRelay ? pusherSource : relaySource;
+    if (other && other.target) other.disconnect();
+    source = nextSource;
     const cur = source.target;
+    if (st.chatSource === 'relay' && !useRelay) {
+      setNotice('relaysrc', 'warn', ru.why === 'reload' ? 'Kick sign-in is selected, but this page was loaded before the relay URL was set. Reload the page (and the OBS overlay).'
+        : 'Kick sign-in is selected, but this browser is not signed in' + (st.relayUrl ? '' : ' (no relay URL set)') + '. Reading the public chat feed instead; replies are off.');
+    } else if (S.notices.relaysrc) setNotice('relaysrc', null);
     if (!want) {
       lastTargetSig = '';
       if (cur) source.disconnect();
       if (!st.channel && !st.roomId && role === 'overlay') setNotice('conn', 'bad', 'No channel set. Add ?channel=yourname to this URL.');
+      refreshRelayInfo();
       return;
     }
-    const next = { channel: st.channel, roomId: st.roomId, key: effectiveKey(), keyUrl: st.keyUrl };
+    const next = useRelay ? { via: 'relay', relayUrl: st.relayUrl, slug: ru.session.user.slug || '' }
+      : { channel: st.channel, roomId: st.roomId, key: effectiveKey(), keyUrl: st.keyUrl };
     const sig = JSON.stringify(next);
     // Don't retry a failed lookup/key on every storage event from another tab: only on a real change or Connect.
-    if (!force && sig === lastTargetSig) return;
+    if (!force && sig === lastTargetSig && cur) return;
     lastTargetSig = sig;
     setNotice('conn', null); setNotice('nomsgs', null); setNotice('key', null);
     source.connect(next);
+    refreshRelayInfo();
   }
 
   function onSourceEvent(ev) {
@@ -2631,6 +2887,7 @@ root.KickRelay = Object.freeze({
       case 'notice': setNotice(ev.code, ev.level, ev.text, ev.link); break;
       case 'message': onChat(ev); break;
       case 'diag': S.diag = { shape: ev.shape, badges: ev.badges }; if (role === 'admin') renderDiag(); break;
+      case 'relay': refreshRelayInfo(); break;
       default: break;
     }
   }
@@ -2641,14 +2898,120 @@ root.KickRelay = Object.freeze({
       seenLocal.add(ev.id);
       if (seenLocal.size > 2000) seenLocal.delete(seenLocal.values().next().value);
     }
+    // Never react to ChatQ's own replies (by message id, marker, or broadcaster + same text).
+    if (selfGuard.isOwn(ev)) return;
     if (S.settings.modCommands) {
       const word = Core.parseModCommand(ev.text, S.settings.command);
       if (word) { onModCommand(word, ev); return; } // a mod command is never also a join
     }
+    const replying = ev.via === 'relay' && S.settings.replies;
+    const msgId = ev.id ? ev.platform + ':' + ev.id : null;
+    if (replying && S.settings.command.toLowerCase() !== POS_COMMAND && Core.matchCommand(ev.text, POS_COMMAND) !== null) {
+      // !pos changes nothing; the shared "seen" list makes sure only one listening page answers it.
+      const first = mutate(function (s) { return msgId ? Core.markSeen(s.queue, msgId) : true; });
+      if (!first) return;
+      const user = Core.cleanUser(ev.user);
+      const inQueue = Core.openEntries(S.queue).some(function (e) { return e.user.toLowerCase() === user.toLowerCase(); });
+      queueReply({ kind: inQueue ? 'pos' : 'notin', user: user });
+      return;
+    }
     const rest = Core.matchCommand(ev.text, S.settings.command);
     if (rest === null) return;
-    mutate(function (s) {
-      return Core.addEntry(s.queue, s.settings, { user: ev.user, text: rest, msgId: ev.id ? ev.platform + ':' + ev.id : null, badges: ev.badges }, Date.now());
+    const r = mutate(function (s) {
+      return Core.addEntry(s.queue, s.settings, { user: ev.user, text: rest, msgId: msgId, badges: ev.badges }, Date.now());
+    });
+    if (!replying || !r) return;
+    if (r.ok) queueReply({ kind: r.action === 'added' ? 'joined' : 'already', user: r.entry.user, text: r.entry.text });
+    else if (r.reason === 'closed' && S.settings.replyClosed) queueReply({ kind: 'closed', user: Core.cleanUser(ev.user) });
+  }
+
+  /* ---------- v3: replies (only through Kick sign-in, only when switched on) ----------
+   * One page per browser sends (the holder of the Web Lock "chatq-reply-sender"); other listening pages
+   * hand their replies to it over the BroadcastChannel. The outbox enforces the rate limits. */
+  const selfGuard = R.createSelfGuard();
+  let isLeader = false, leaderAbort = null;
+  const outbox = R.createOutbox({
+    send: function (text) {
+      selfGuard.noteSent(text, null); // before sending: Kick's webhook echo can arrive before the reply returns
+      return relaySource.send(text).then(function (res) { if (res && res.messageId) selfGuard.noteSent(null, res.messageId); return res; });
+    },
+    resolve: function (item) {
+      loadAll();
+      const open = Core.openEntries(S.queue);
+      const key = String(item.user || '').toLowerCase();
+      const i = open.findIndex(function (e) { return e.user.toLowerCase() === key; });
+      return i < 0 ? null : { pos: i + 1, count: open.length };
+    },
+    templates: function () { return S.settings.replyTpl || R.DEFAULT_TEMPLATES; },
+    onLog: function (l) { S.replyLog.push(l); if (S.replyLog.length > 30) S.replyLog.shift(); render(); },
+    onError: function (code) {
+      if (code === 'sending_disabled' || code === 'relay_send_disabled') {
+        mutate(function (s) { s.settings.replies = false; });
+        setNotice('reply', 'bad', code === 'relay_send_disabled' ? 'Replies turned off: the relay operator has sending disabled.' : 'Replies turned off: this sign-in does not allow sending (chat:write).');
+        refreshRelayInfo();
+      }
+    }
+  });
+  // Read-only diagnostics for tests and troubleshooting (no tokens, no chat text).
+  window.__chatqState = function () {
+    return { role: role, source: source === relaySource ? 'relay' : source === pusherSource ? 'pusher' : 'none', target: !!(source && source.target),
+      relay: Object.assign({}, S.relay), replies: S.settings.replies, leader: isLeader, outbox: outbox.size, effective: repliesEffective(),
+      clientStatus: relaySource && S.settings.relayUrl && relaySource.client(S.settings.relayUrl) ? relaySource.client(S.settings.relayUrl).status : null };
+  };
+  function repliesEffective() {
+    return isHost && S.settings.replies === true && !!relaySource && source === relaySource && !!relaySource.target && S.relay.canSend && S.relay.connected;
+  }
+  function updateLeadership() {
+    const want = repliesEffective();
+    const locks = navigator.locks && typeof navigator.locks.request === 'function' ? navigator.locks : null;
+    if (!want) {
+      if (leaderAbort) { leaderAbort.abort(); leaderAbort = null; }
+      isLeader = false; outbox.clear();
+      return;
+    }
+    if (!locks) { isLeader = role === 'admin'; return; } // no Web Locks: only the main page sends
+    if (leaderAbort) return;
+    const ac = new AbortController();
+    leaderAbort = ac;
+    locks.request('chatq-reply-sender', { signal: ac.signal }, function () {
+      if (ac.signal.aborted) return null;
+      isLeader = true; render();
+      return new Promise(function (resolve) { ac.signal.addEventListener('abort', function () { isLeader = false; resolve(); }); });
+    }).catch(function () { if (leaderAbort === ac) { isLeader = false; leaderAbort = null; } });
+  }
+  function validReplyItem(it) {
+    if (!it || typeof it !== 'object' || R.KINDS.indexOf(it.kind) === -1) return null;
+    const out = { kind: it.kind, user: Core.cleanUser(typeof it.user === 'string' ? it.user : '') };
+    if (typeof it.text === 'string') out.text = Core.cleanText(it.text, 200);
+    if (Array.isArray(it.users)) out.users = it.users.slice(0, 20).filter(function (u) { return typeof u === 'string'; }).map(Core.cleanUser);
+    return out;
+  }
+  function queueReply(item) {
+    if (!isHost || !S.settings.replies) return;
+    const it = validReplyItem(item);
+    if (!it) return;
+    if (isLeader && repliesEffective()) outbox.push(it);
+    else if (bc) { try { bc.postMessage({ t: 'reply', item: it }); } catch (e) { /* ignore */ } }
+  }
+  // Updates S.relay from the sign-in client (async: reads the relay's /config once). Several refreshes can
+  // overlap (sign-in finishing, socket status changes); only the NEWEST one is applied, so a slow older
+  // answer can never flip the state back (e.g. briefly disable the Reply switch).
+  let relayGen = 0;
+  function refreshRelayInfo() {
+    if (!isHost || !relaySource) { updateLeadership(); return; }
+    const gen = ++relayGen;
+    const st = S.settings;
+    const c = st.relayUrl && (window.__chatqRelayOrigins || []).indexOf(st.relayUrl) !== -1 ? relaySource.client(st.relayUrl) : null;
+    if (!c) {
+      S.relay = { configured: !!st.relayUrl, signedIn: false, name: '', slug: '', canSend: false, reason: st.relayUrl ? 'reload' : 'no_relay', connected: false };
+      updateLeadership(); render(); broadcastState(); return;
+    }
+    c.canSend().then(function (cs) { return cs; }, function () { return { ok: false, reason: 'relay_unreachable' }; }).then(function (cs) {
+      if (gen !== relayGen) return; // superseded by a newer refresh
+      const sess = c.session();
+      S.relay = { configured: true, signedIn: !!sess, name: sess ? Core.cleanText(sess.user.name || '', 40) : '', slug: sess ? Core.cleanText(sess.user.slug || '', 40) : '',
+        canSend: !!cs.ok && !!sess, reason: cs.reason || '', connected: c.status === 'connected' && source === relaySource && !!relaySource.target };
+      updateLeadership(); render(); broadcastState();
     });
   }
 
@@ -2724,6 +3087,7 @@ root.KickRelay = Object.freeze({
         if (first) Core.setPicked(s.queue, first.id);
       });
       setNotice('draw', null);
+      queueReply({ kind: 'winner', users: rec.winners.map(function (w) { return w.user; }) });
       return rec;
     }).catch(function (e) {
       setNotice('draw', 'bad', e && e.message ? e.message : 'The draw failed.');
@@ -2735,7 +3099,8 @@ root.KickRelay = Object.freeze({
   function snapshot() {
     return { t: 'state', hostId: hostId, role: role, settings: S.settings, queue: { entries: S.queue.entries, picked: S.queue.picked },
       draws: { draws: S.draws.draws, banner: S.draws.banner }, modlog: S.modlog,
-      status: S.status, notices: S.notices, connected: !!(source && source.target), at: Date.now() };
+      status: S.status, notices: S.notices, connected: !!(source && source.target), at: Date.now(),
+      relay: S.relay, repliesActive: repliesEffective() };
   }
   function broadcastState() { if (bc && isHost) { try { bc.postMessage(snapshot()); } catch (e) { console.error(e); } } }
   let bTimer = null;
@@ -2750,6 +3115,7 @@ root.KickRelay = Object.freeze({
       if (isHost) {
         if (d.t === 'hello') broadcastState();
         else if (d.t === 'cmd') applyCmd(d.cmd);
+        else if (d.t === 'reply') { const it = validReplyItem(d.item); if (it && isLeader && repliesEffective()) outbox.push(it); }
       } else if (role === 'remote' && d.t === 'state') {
         S.lastHostAt = Date.now();
         S.settings = Core.sanitizeSettings(d.settings);
@@ -2759,6 +3125,8 @@ root.KickRelay = Object.freeze({
         if (d.status && typeof d.status === 'object') S.status = d.status;
         S.remoteNotices = d.notices && typeof d.notices === 'object' ? d.notices : {};
         S.remoteRole = d.role; S.remoteConnected = !!d.connected;
+        if (d.relay && typeof d.relay === 'object') S.relay = d.relay;
+        if (typeof d.repliesActive === 'boolean') S.remoteRepliesActive = d.repliesActive;
         delete S.notices.remote;
         render();
       }
@@ -2918,6 +3286,7 @@ root.KickRelay = Object.freeze({
     if (st.key) q.set('key', st.key);
     if (st.keyUrl) q.set('keyUrl', st.keyUrl);
     if (st.modCommands) q.set('mod', '1');
+    if (st.chatSource === 'relay' && st.relayUrl) { q.set('src', 'relay'); q.set('relay', st.relayUrl); }
     q.set('admin', 'false'); q.set('bg', 'transparent');
     q.set('theme', st.theme); q.set('rows', String(st.overlayCount));
     if (st.title !== 'Queue') q.set('title', st.title);
@@ -3055,8 +3424,51 @@ root.KickRelay = Object.freeze({
     $('setDrawExclude').checked = st.drawExclude;
     $('overlayUrl').value = overlayUrl();
     $('remoteUrl').value = remoteUrl();
-    renderDraws(); renderModlog(); renderDiag();
+    renderDraws(); renderModlog(); renderDiag(); renderRelay();
     renderStatus(); renderNotices();
+  }
+
+  const REPLY_WHY = {
+    no_relay: 'Set a relay URL and sign in with Kick to use replies.',
+    reload: 'Reload this page so its security policy allows the relay URL.',
+    signedout: 'Sign in with Kick first.',
+    missing_scope: 'Your Kick sign-in does not allow sending yet: click "Allow replies".',
+    not_allowed: 'Click "Allow replies" to let ChatQ send.',
+    relay_send_disabled: 'The relay operator has sending turned off (SEND_ENABLED), so replies are not possible with this relay.',
+    relay_unreachable: 'The relay cannot be reached right now.',
+    direct_mode: 'This relay runs in direct mode; ChatQ replies need a relay in proxy mode.'
+  };
+  function renderRelay() {
+    const st = S.settings, ri = S.relay || {};
+    const remote = role === 'remote';
+    $('setSource').value = st.chatSource;
+    const ru = $('setRelayUrl'); if (document.activeElement !== ru) ru.value = st.relayUrl;
+    $('relayStateBadge').textContent = ri.signedIn ? (ri.connected ? 'connected' : 'signed in') : st.chatSource === 'relay' ? 'not signed in' : 'off';
+    $('relayWho').textContent = ri.signedIn ? 'Signed in as ' + (ri.name || ri.slug || '?') + (ri.slug ? ' (kick.com/' + ri.slug + ')' : '') + '.' : remote ? 'Sign in from the main ChatQ page in this browser.' : 'Not signed in.';
+    $('signInBtn').hidden = remote || !!ri.signedIn;
+    $('signInBtn').disabled = !st.relayUrl;
+    $('signOutBtn').hidden = remote || !ri.signedIn;
+    const why = ri.canSend ? '' : (REPLY_WHY[ri.reason] || 'Replies are not available right now.');
+    $('allowRepliesBtn').hidden = remote || !(ri.signedIn && (ri.reason === 'missing_scope' || ri.reason === 'not_allowed'));
+    const box = $('setReplies');
+    box.checked = st.replies;
+    box.disabled = !st.replies && !ri.canSend; // can always be switched OFF
+    const active = remote ? !!S.remoteRepliesActive : repliesEffective();
+    $('replyWhy').textContent = st.replies && !active ? 'Replies are switched on but NOT active: ' + (why || 'connect with Kick sign-in first.') : why;
+    const tpl = st.replyTpl || R.DEFAULT_TEMPLATES;
+    document.querySelectorAll('[data-tpl]').forEach(function (n) { if (document.activeElement !== n) n.value = tpl[n.dataset.tpl] || ''; });
+    $('setReplyClosed').checked = st.replyClosed;
+    // the big indicator
+    const banner = $('replyBanner');
+    banner.hidden = !st.replies;
+    banner.classList.toggle('inactive', !active);
+    $('replyBannerLabel').textContent = active ? 'REPLIES ON' : 'REPLIES SWITCHED ON, NOT ACTIVE';
+    $('replyBannerText').textContent = active ? 'ChatQ is posting in your Kick chat as ' + (ri.name || ri.slug || 'you') + '.' : (why || 'Connect with Kick sign-in to start replying.');
+    const ol = $('replyLog'); ol.textContent = '';
+    S.replyLog.slice().reverse().forEach(function (l) { ol.appendChild(el('li', '', new Date(l.at).toLocaleTimeString() + '  ' + l.kind + ': ' + l.text.replace(new RegExp(R.MARKER, 'g'), ''))); });
+    $('footRole').textContent = role === 'remote' ? $('footRole').textContent : active
+      ? 'ChatQ only listens while this page or the OBS overlay is open. Reply in chat is ON: it posts in your chat.'
+      : 'ChatQ only listens while this page or the OBS overlay is open. It never posts in chat unless you sign in and turn on Reply in chat.';
   }
 
   function renderOverlay() {
@@ -3128,7 +3540,7 @@ root.KickRelay = Object.freeze({
     $('pickBtn').addEventListener('click', function () {
       const id = Core.pickRandomId(S.queue, Math.random);
       if (!id) { setNotice('pick', 'info', 'Nobody to pick yet.'); setTimeout(function () { setNotice('pick', null); }, 3000); return; }
-      act({ op: 'pick', id: id });
+      act({ op: 'pick', id: id, announce: true });
       const e = S.queue.entries.find(function (x) { return x.id === id; });
       if (e) { setNotice('pick', 'info', 'Picked: ' + e.user); setTimeout(function () { setNotice('pick', null); }, 5000); }
       setTimeout(function () { const li = $('list').querySelector('.picked'); if (li && li.scrollIntoView) li.scrollIntoView({ block: 'nearest' }); }, 100);
@@ -3219,7 +3631,55 @@ root.KickRelay = Object.freeze({
         else { let ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; } done(ok); }
       });
     });
+    // v3: Kick sign-in and replies
+    $('setSource').addEventListener('change', function (e) { act({ op: 'settings', patch: { chatSource: e.target.value } }); });
+    $('setRelayUrl').addEventListener('change', function (e) {
+      const v = e.target.value.trim(); const origin = !v ? '' : Core.normalizeRelayUrl(v);
+      const needReload = origin && (window.__chatqRelayOrigins || []).indexOf(origin) === -1;
+      $('setRelayUrlErr').textContent = origin === null ? 'Use the relay\'s plain https:// address (no path).' : needReload ? 'Saved. Reload this page (and the OBS overlay) so its security policy allows ' + origin + '.' : '';
+      if (origin !== null) act({ op: 'settings', patch: { relayUrl: origin, chatSource: origin ? 'relay' : S.settings.chatSource } });
+    });
+    $('signInBtn').addEventListener('click', function () { startSignIn(false); });
+    $('allowRepliesBtn').addEventListener('click', function () { startSignIn(true); });
+    $('signOutBtn').addEventListener('click', function (e) {
+      confirmTwice(e.currentTarget, 'Sign out', 'Tap again to sign out', function () {
+        const c = relaySource && S.settings.relayUrl ? relaySource.client(S.settings.relayUrl) : null;
+        mutate(function (s) { s.settings.replies = false; });
+        if (relaySource) relaySource.disconnect();
+        (c ? c.signOut() : Promise.resolve()).catch(function () {}).then(function () { syncConnection(true); refreshRelayInfo(); });
+      });
+    });
+    $('setReplies').addEventListener('change', function (e) { act({ op: 'settings', patch: { replies: e.target.checked } }); });
+    $('replyOffBtn').addEventListener('click', function () { act({ op: 'settings', patch: { replies: false } }); });
+    document.querySelectorAll('[data-tpl]').forEach(function (n) {
+      n.addEventListener('change', function () {
+        const t = Object.assign({}, S.settings.replyTpl || R.DEFAULT_TEMPLATES);
+        t[n.dataset.tpl] = n.value;
+        act({ op: 'settings', patch: { replyTpl: t } });
+      });
+    });
+    $('setReplyClosed').addEventListener('change', function (e) { act({ op: 'settings', patch: { replyClosed: e.target.checked } }); });
+    $('relayAcceptBtn').addEventListener('click', function () {
+      const origin = $('relayConfirm')._origin;
+      $('relayConfirm').hidden = true;
+      if (origin) act({ op: 'settings', patch: { relayUrl: origin, chatSource: 'relay' } });
+    });
+    $('relayRejectBtn').addEventListener('click', function () { $('relayConfirm').hidden = true; });
     setInterval(render, 15000); // refresh "joined Xm ago"
+  }
+
+  // Sign in (or re-consent with chat:write) through the configured relay. Redirects to Kick.
+  function startSignIn(withSend) {
+    const url = S.settings.relayUrl;
+    if (!url) { setNotice('relay', 'bad', 'Set the relay URL first.'); return; }
+    if ((window.__chatqRelayOrigins || []).indexOf(url) === -1) { setNotice('relay', 'bad', 'Reload this page first so its security policy allows ' + url + '.'); return; }
+    const c = relaySource.client(url);
+    if (!c) { setNotice('relay', 'bad', 'The Kick sign-in client is not available.'); return; }
+    mutate(function (s) { s.settings.chatSource = 'relay'; });
+    const p = withSend ? c.setAllowSending(true) : c.signIn({ withSend: false });
+    Promise.resolve(p).then(function () { refreshRelayInfo(); }, function (e) {
+      setNotice('relay', 'bad', 'Could not start Kick sign-in: ' + Core.cleanText(e && (e.message || e.code) || 'error', 160));
+    });
   }
 
   /* ---------- self-test (pure functions; open index.html?selftest=1) ---------- */
@@ -3509,11 +3969,21 @@ root.KickRelay = Object.freeze({
         ['https://key.example.workers.dev/', 'https://k.example/x?y=1', null, null, null, null, null, null, null]);
     });
     t('keyUrl origin', function () { return eq(Core.keyUrlOrigin('https://k.example:8443/a?b=1'), 'https://k.example:8443'); });
-    t('CSP meta written by the bootstrap: fixed policy + only configured keyUrl origins', function () {
+    t('CSP meta written by the bootstrap: fixed policy + only configured keyUrl and relay origins', function () {
       const metas = document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]');
       const o = window.__chatqKeyOrigins || [];
-      const want = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (o.length ? ' ' + o.join(' ') : '') + "; img-src data:; base-uri 'none'; form-action 'none'";
-      return eq([metas.length, metas[0] && metas[0].content, o.every(function (x) { return /^https:\/\/[^/\s;]+$/.test(x); })], [1, want, true]);
+      const x = window.__chatqConnectExtra || [];
+      const want = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (x.length ? ' ' + x.join(' ') : '') + "; img-src data:; base-uri 'none'; form-action 'none'";
+      const relayOk = x.slice(o.length).every(function (v) { return /^(https:\/\/|wss:\/\/|(http|ws):\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$)[^/\s;]+$/.test(v) || /^(http|ws):\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(v); });
+      return eq([metas.length, metas[0] && metas[0].content, o.every(function (v) { return /^https:\/\/[^/\s;]+$/.test(v); }), relayOk], [1, want, true, true]);
+    });
+    t('v3: relay URL validation: origin only, https (http only for loopback)', function () {
+      const n = Core.normalizeRelayUrl;
+      return eq([n('https://r.example.workers.dev'), n('https://r.example/'), n('https://r.example/x'), n('http://r.example'), n('http://127.0.0.1:8801'), n('https://u:p@r.example'), n('https://r.example?x=1'), n('')],
+        ['https://r.example.workers.dev', 'https://r.example', null, null, 'http://127.0.0.1:8801', null, null, null]);
+    });
+    t('v3: replies are OFF by default and cannot come from old data', function () {
+      return eq([Core.sanitizeSettings(null).replies, Core.sanitizeSettings({ replies: 'true' }).replies, Core.migrate({ settings: clone(V1_SETTINGS) }).settings.replies, Core.sanitizeSettings(null).chatSource], [false, false, false, 'pusher']);
     });
 
     await Promise.all(pending);
@@ -3567,13 +4037,62 @@ root.KickRelay = Object.freeze({
       }
     }
     if (isHost) {
-      source = createKickSource(onSourceEvent);
+      pusherSource = createKickSource(onSourceEvent);
+      relaySource = createRelaySource(onSourceEvent);
+      source = pusherSource;
       applyUrlSettings();
+      applyUrlRelay();
       if (role === 'overlay' && !S.settings.channel && !S.settings.roomId) setNotice('conn', 'bad', 'No channel set. Add ?channel=yourname to this URL.');
-      syncConnection();
+      if (P.has('code') || P.has('error')) finishSignIn(); else syncConnection();
+      refreshRelayInfo();
       setInterval(broadcastState, 10000);
     }
     render();
+  }
+
+  // v3: ?relay= and ?src= from the URL. The OBS overlay takes them as given (it cannot sign in by itself and a
+  // session is only ever used with the relay that created it). The main page asks before switching relays.
+  function applyUrlRelay() {
+    const raw = P.get('relay');
+    const origin = raw ? Core.normalizeRelayUrl(raw) : null;
+    if (role === 'overlay') {
+      if (origin || P.get('src')) {
+        mutate(function (s) {
+          if (origin) s.settings.relayUrl = origin;
+          if (P.get('src') === 'relay' || P.get('src') === 'pusher') s.settings.chatSource = P.get('src');
+        });
+      }
+      return;
+    }
+    if (role === 'admin' && raw) {
+      if (!origin) { S.notices.relayurl = { level: 'warn', text: 'The relay in this URL was ignored: it must be a plain https:// address.' }; return; }
+      if (origin === S.settings.relayUrl) return;
+      $('relayConfirmUrl').textContent = origin;
+      $('relayConfirm')._origin = origin;
+      $('relayConfirm').hidden = false;
+    }
+  }
+
+  // v3: back from Kick's sign-in page (?code=&state=, or ?error=).
+  function finishSignIn() {
+    const url = S.settings.relayUrl;
+    const c = url && (window.__chatqRelayOrigins || []).indexOf(url) !== -1 ? relaySource.client(url) : null;
+    if (!c) { setNotice('relay', 'bad', 'Back from Kick sign-in, but no relay URL is set on this page.'); syncConnection(); return; }
+    setNotice('relay', 'info', 'Finishing Kick sign-in...');
+    c.handleRedirect().then(function (sess) {
+      if (!sess) { setNotice('relay', 'bad', 'Kick sign-in did not finish. Please try again.'); syncConnection(); refreshRelayInfo(); return; }
+      setNotice('relay', null);
+      mutate(function (s) {
+        s.settings.chatSource = 'relay';
+        if (sess.user && sess.user.slug) s.settings.channel = Core.normalizeSlug(sess.user.slug) || s.settings.channel;
+        s.settings.connected = true;
+      });
+      syncConnection(true);
+      refreshRelayInfo();
+    }, function (e) {
+      setNotice('relay', 'bad', 'Kick sign-in failed: ' + Core.cleanText(e && (e.message || e.code) || 'error', 160));
+      syncConnection();
+    });
   }
 
   try { boot(); } catch (e) { console.error(e); }

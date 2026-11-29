@@ -4,11 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Tight CSP: no third-party scripts, no fonts, no images. The only network the page may use is
-     Kick's channel lookup (https://kick.com), Pusher's us2 WebSocket and, ONLY when you configured one,
-     the origin of your own optional key worker (keyUrl).
+     Kick's channel lookup (https://kick.com), Pusher's us2 WebSocket and, ONLY when you configured them,
+     the origin of your own optional key worker (keyUrl) and of the optional sign-in relay (relayUrl,
+     https:// and wss:// for that one origin; http:// and ws:// only for a loopback test relay).
      A meta CSP cannot be changed after load, so this tiny bootstrap (the first script, before anything
      else loads) writes the CSP meta tag: the fixed policy below, plus the keyUrl origin in connect-src when
-     ?keyUrl= is in the URL or a keyUrl is saved in Settings. If anything here fails, the fixed policy is
+     ?keyUrl= is in the URL or a keyUrl is saved in Settings (same for ?relay= / a saved relay URL; a relay
+     from the URL is still only USED after you confirm it). If anything here fails, the fixed policy is
      written without any keyUrl origin. Self-hosters who prefer a static tag can replace this script with
      one <meta http-equiv="Content-Security-Policy" content="..."> line (see README, "Key worker"). -->
 <script>
@@ -17,6 +19,21 @@
   var BASE = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com";
   var TAIL = "; img-src data:; base-uri 'none'; form-action 'none'";
   var origins = [];
+  var relay = [];
+  function addRelay(u) {
+    try {
+      if (typeof u !== 'string' || !u || u.length > 300 || /[\s#?]/.test(u)) return;
+      var x = new URL(u);
+      if (x.username || x.password || !x.hostname || (x.pathname !== '/' && x.pathname !== '')) return;
+      var loop = x.hostname === '127.0.0.1' || x.hostname === 'localhost' || x.hostname === '[::1]';
+      var ws;
+      if (x.protocol === 'https:') ws = 'wss://' + x.host;
+      else if (x.protocol === 'http:' && loop) ws = 'ws://' + x.host;
+      else return;
+      if (!/^https?:\/\/[A-Za-z0-9.:\[\]-]+$/.test(x.origin)) return;
+      if (relay.indexOf(x.origin) === -1) relay.push(x.origin, ws);
+    } catch (e) { /* not a usable URL: ignore */ }
+  }
   function add(u) {
     try {
       if (typeof u !== 'string' || !u || u.length > 300 || /[\s#]/.test(u)) return;
@@ -30,12 +47,17 @@
     var saved = null;
     try { saved = JSON.parse(window.localStorage.getItem('chatqueue_settings') || 'null'); } catch (e) { saved = null; }
     if (saved && typeof saved === 'object') add(saved.keyUrl);
-  } catch (e) { origins = []; }
+    addRelay(new URLSearchParams(location.search).get('relay'));
+    if (saved && typeof saved === 'object') addRelay(saved.relayUrl);
+  } catch (e) { origins = []; relay = []; }
+  var extra = origins.concat(relay);
   var m = document.createElement('meta');
   m.httpEquiv = 'Content-Security-Policy';
-  m.content = BASE + (origins.length ? ' ' + origins.join(' ') : '') + TAIL;
+  m.content = BASE + (extra.length ? ' ' + extra.join(' ') : '') + TAIL;
   document.head.appendChild(m);
   window.__chatqKeyOrigins = origins.slice(); // read by the app: a keyUrl is only fetched if its origin is allowed here
+  window.__chatqRelayOrigins = relay.filter(function (x) { return /^https?:/.test(x); }); // same for the relay
+  window.__chatqConnectExtra = extra.slice();
 })();
 </script>
 <meta name="referrer" content="no-referrer">
@@ -148,6 +170,16 @@ textarea{font:inherit;color:inherit;width:100%;max-width:100%;min-height:6em;pad
   .toolbar h2{flex:1 0 100%}
 }
 
+/* ---------- v3: sign-in relay and replies ---------- */
+.replybanner{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:.7em .9em;border-radius:var(--radius);
+  background:var(--bad);color:#fff;font-weight:800;font-size:1.1rem;border:3px solid #fff3}
+.replybanner.inactive{background:var(--warn);color:#111}
+.replybanner .rb-text{flex:1 1 220px;min-width:0;font-weight:700;font-size:.95rem}
+.replybanner .btn{background:#fff;color:#111;border-color:transparent}
+.relaywho{font-weight:700}
+.tplgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 12px;margin-top:8px}
+.panel h3{margin:14px 0 4px;font-size:1rem}
+
 /* ---------- overlay ---------- */
 html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 .overlay{--rows:8;position:relative;height:100vh;width:100vw;overflow:hidden;padding:.5em .7em;display:flex;flex-direction:column;
@@ -200,6 +232,19 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     </form>
     <button id="openToggle" type="button" class="btn toggle" aria-pressed="true">Queue OPEN</button>
   </header>
+
+  <div id="replyBanner" class="replybanner" hidden role="status" aria-live="polite">
+    <span id="replyBannerLabel">REPLIES ON</span>
+    <span class="rb-text" id="replyBannerText"></span>
+    <button id="replyOffBtn" type="button" class="btn small">Turn replies off</button>
+  </div>
+
+  <div id="relayConfirm" class="notice" hidden>
+    <p class="bad">This link asks ChatQ to use the sign-in relay <code id="relayConfirmUrl"></code>.
+      Only accept a relay you trust: it sees your Kick sign-in in transit.
+      <button id="relayAcceptBtn" type="button" class="btn small">Use this relay</button>
+      <button id="relayRejectBtn" type="button" class="btn small">Ignore</button></p>
+  </div>
 
   <div class="status" aria-label="Connection status">
     <span class="chip" id="stLookup" data-state="idle">Lookup</span>
@@ -274,6 +319,54 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     </details>
   </section>
 
+  <details class="panel" id="relayBox">
+    <summary>Kick sign-in (optional): real badges and replies <span class="count" id="relayStateBadge">off</span></summary>
+    <p class="hint">Without sign-in, ChatQ reads your public chat feed (read-only, nothing to set up). With
+      <b>Sign in with Kick</b>, chat comes through Kick's official webhooks via a small relay, with real
+      subscriber and moderator badges, and ChatQ can <b>reply in chat</b> if you allow it. Your Kick tokens stay in
+      this browser; the relay sees them in transit when you sign in and when they refresh, and is written never to
+      store or log them. Run your own relay (SELF-HOST.md) to take the third party out completely.</p>
+    <div class="grid">
+      <div class="field">
+        <label for="setSource">Chat source</label>
+        <select id="setSource"><option value="pusher">Public chat feed (no sign-in, read-only)</option><option value="relay">Kick sign-in (relay)</option></select>
+      </div>
+      <div class="field">
+        <label for="setRelayUrl">Relay URL (https://, the relay you trust)</label>
+        <input id="setRelayUrl" type="text" spellcheck="false" autocapitalize="off" maxlength="300" placeholder="https://your-relay.example.workers.dev">
+        <span class="err" id="setRelayUrlErr" aria-live="polite"></span>
+      </div>
+    </div>
+    <div class="toolbar" style="margin-top:10px">
+      <button id="signInBtn" type="button" class="btn primary">Sign in with Kick</button>
+      <button id="signOutBtn" type="button" class="btn small danger" hidden>Sign out</button>
+      <span class="hint" id="relayWho">Not signed in.</span>
+    </div>
+
+    <h3>Reply in chat</h3>
+    <div class="field check">
+      <input id="setReplies" type="checkbox">
+      <label for="setReplies">Reply in chat (ChatQ posts as your Kick account)</label>
+    </div>
+    <p class="hint" id="replyWhy"></p>
+    <div class="toolbar"><button id="allowRepliesBtn" type="button" class="btn small" hidden>Allow replies (asks Kick for chat:write)</button></div>
+    <p class="hint">When on, ChatQ answers a join with the viewer's place, answers <code>!pos</code>, and announces a pick
+      or a draw winner. At most 1 reply every 2 seconds (5 in a burst), at most 20 waiting; position replies are combined.
+      Replies are one line, at most 500 characters, and viewer text is cleaned so nobody can make ChatQ type a command.
+      Empty template = that reply is off. Placeholders: <code>{user}</code> <code>{pos}</code> <code>{count}</code> <code>{text}</code>.</p>
+    <div class="tplgrid">
+      <div class="field"><label for="tplJoined">After a join</label><input id="tplJoined" data-tpl="joined" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplAlready">Already in the queue (bare or repeated join)</label><input id="tplAlready" data-tpl="already" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplPos">Answer to !pos</label><input id="tplPos" data-tpl="pos" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplNotin">!pos from someone not in the queue</label><input id="tplNotin" data-tpl="notin" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplPicked">Pick random</label><input id="tplPicked" data-tpl="picked" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplWinner">Draw winner(s)</label><input id="tplWinner" data-tpl="winner" type="text" maxlength="300"></div>
+      <div class="field"><label for="tplClosed">Join while the queue is closed</label><input id="tplClosed" data-tpl="closed" type="text" maxlength="300"></div>
+      <div class="field check"><input id="setReplyClosed" type="checkbox"><label for="setReplyClosed">Send the "closed" reply (off = say nothing while closed)</label></div>
+    </div>
+    <details style="margin-top:8px"><summary class="hint" style="cursor:pointer">Reply log</summary><ol id="replyLog" class="modlog" aria-label="Reply log"></ol></details>
+  </details>
+
   <details class="panel" id="settingsBox">
     <summary>Settings</summary>
     <div class="grid">
@@ -323,7 +416,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       </div>
       <span class="err" id="setModErr" aria-live="polite"></span>
     </div>
-    <p class="hint">Mod commands are OFF by default. ChatQ trusts the badges in Kick's chat feed, which it cannot verify, so treat them as a convenience, not security. They never post in chat.</p>
+    <p class="hint">Mod commands are OFF by default. With the public chat feed, ChatQ trusts badges it cannot verify, so treat them as a convenience, not security. With Kick sign-in the badges come from Kick's signed webhooks. Mod commands never post in chat.</p>
     <details>
       <summary class="hint" style="cursor:pointer">Chat feed diagnostics (badge shape)</summary>
       <p class="hint">Shape of the last chat message's sender (field names and types only, no values), and the badges ChatQ read. Use this to check the real Kick payload (TEST-CHECKLIST).</p>
@@ -346,7 +439,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
   </section>
 
   <footer>
-    <span id="footRole">ChatQ only listens while this page or the OBS overlay is open. It never posts in chat.</span>
+    <span id="footRole">ChatQ only listens while this page or the OBS overlay is open. It never posts in chat unless you sign in and turn on Reply in chat.</span>
     <br>ChatQ <span id="appVersion">v2.0.0</span> &middot; <a href="?selftest=1">Run self-test</a>
   </footer>
 </main>
@@ -374,11 +467,11 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
   <p><a href="./">Back to ChatQ</a></p>
 </section>
 
-<script id="chatq-core">
-/*@inline src/core.js*/
-</script>
 <script id="chatq-replies">
 /*@inline src/replies.js*/
+</script>
+<script id="chatq-core">
+/*@inline src/core.js*/
 </script>
 <script id="kick-relay-client">
 /*@inline src/kick-relay-client.js*/

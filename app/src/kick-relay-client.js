@@ -404,6 +404,9 @@ class KickRelaySource {
     url.searchParams.set(A.state, state);
     this._setStatus('signingin');
     if (opts.redirect === false) return url.toString();
+    // ChatQ: leaving for Kick's consent page is not "closing": keep the chat subscription
+    // (the page comes straight back and would otherwise race its own unsubscribe).
+    this._leavingForSignIn = true;
     this._navigate(url.toString());
     return url.toString();
   }
@@ -646,6 +649,7 @@ class KickRelaySource {
   _unsubscribeKeepalive() {
     // Best effort on page close so idle streamers cost nothing (proxy mode only).
     const rec = this._load();
+    if (this._leavingForSignIn) return;
     if (!rec || this._intentional || (this.mode === 'direct') || (this._cfg && this._cfg.subscribe_mode === 'direct' && this.mode === 'auto')) return;
     try {
       this._fetch(`${this.workerUrl}/unsubscribe`, { method: 'POST', keepalive: true, cache: 'no-store', credentials: 'omit', headers: { authorization: `Bearer ${rec.access}`, 'content-type': 'application/json' }, body: '{"closing":true}' });
@@ -744,6 +748,13 @@ class KickRelaySource {
       } else if (m.t === 'err') {
         const code = typeof m.code === 'string' ? m.code : 'error';
         if (code === 'auth_failed') this._needRefresh = true;
+        if ((code === 'token_expired' || code === 'evicted') && this._ws === ws) {
+          // ChatQ (review fix M4 / M2): the relay is closing this socket. Do not wait for the close
+          // frame (it can arrive late): drop it and reconnect now, with a fresh token after expiry.
+          this._stopSocket();
+          if (code === 'token_expired') { this._needRefresh = true; this._attempts = 0; this._scheduleReconnect('token_expired', 50); }
+          else this._scheduleReconnect('evicted');
+        }
         const msgs = { overflow: 'Chat is arriving faster than the relay forwards it; some messages were skipped.', too_many_sockets: 'Too many open tabs for this channel.', token_expired: 'Sign-in token expired; reconnecting with a fresh one.', evicted: 'The relay closed a waiting connection; reconnecting.' };
         this._error(code, msgs[code] || code);
       }
