@@ -1,5 +1,29 @@
 # Changelog
 
+## 3.1.0 (2026-11-28) - Lanes and the YouTube lane
+
+### Added
+- **Lanes:** several queues, each with its own name, chat command, type, open/closed switch, caps and overlay
+  visibility. A new install has one lane, `!q`, and behaves as before. Queue rules, pick, draw (records its lane),
+  mod commands (`!next songs`), `!pos`, replies (name the lane only with more than one lane), the overlay
+  (`&lane=<id>` or all lanes) and the OBS dock all work per lane.
+- **YouTube lane (keyless):** `!yt` + the 11-character video id, or a YouTube link; anything invalid is ignored silently.
+  Thumbnail from `i.ytimg.com`, requester and id shown (no title is fetched, no API key, no Data API). Plays through
+  YouTube's embedded player: auto-advance, Skip, Remove, Pause/Resume, Volume, "can't be played here" then next,
+  optional hold-for-approval (off by default), per-viewer cap, max queue length, max play minutes.
+- The OBS **overlay is the player** (`&player=1`, autoplay, audio via OBS); the OBS dock controls it over the existing
+  channel and shows its state. A normal tab can play too (one click to start) and yields to an overlay player in the
+  same browser (one player per browser).
+- The player is never recreated by list renders, chat, reconnects, settings or storage events.
+- Resume after refresh/restart: now-playing entry, position and paused state are saved; finished or removed entries
+  never come back.
+- CSP additions (only when a YouTube lane exists): `script-src https://www.youtube.com`, `frame-src
+  https://www.youtube-nocookie.com https://www.youtube.com`, `img-src https://i.ytimg.com`.
+
+### Changed
+- Storage schema v3 (`queues`, per-lane settings, `playstate`); v1/v2 data migrates into the default lane, with a backup.
+- Draw history CSV has a trailing `lane` column.
+
 ## 3.0.0 (2026-11-28) - ChatQ with optional Kick sign-in and replies
 
 First release of this repository. It brings together two reviewed drafts:

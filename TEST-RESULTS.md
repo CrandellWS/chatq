@@ -1,17 +1,17 @@
 # Test results
 
-Run on 2026-11-28, local machine, fully offline (mock Kick on 127.0.0.1; headless
+Run on 2026-11-28 (lanes and YouTube lane added the same day), local machine, fully offline (mock Kick on 127.0.0.1; headless
 Chrome with every non-loopback hostname blocked). Nothing was deployed; no real
 Kick, Pusher, Cloudflare or OBS was contacted.
 
-Command (from `relay/`): `taskset -c 0-3 nice -n 15 npm test`
+Command (from `relay/`): `taskset -c 4-5 nice -n 15 npm test`
 (= build check + `node --test --test-concurrency=1 --test-force-exit` over
 `app/test`, `relay/test/unit`, `relay/test/integration`).
 
 Tools: Node 22.22.1, wrangler 4.169.0, miniflare 5.20261127.0-beta (workerd),
 Google Chrome 155.0.8059.84 headless.
 
-**Final run: 81 tests, 81 PASS, 0 FAIL, 0 skipped (44.7 s). In-page self-test 115/115. `app/index.html` matches its sources.**
+**Final run: 120 tests, 120 PASS, 0 FAIL, 0 skipped (85 s; 81 before lanes + 39 new). In-page self-test 130/130 (115 before + 15 new). `app/index.html` matches its sources.**
 
 ## PASS (seen passing in the final run)
 
@@ -36,6 +36,26 @@ Google Chrome 155.0.8059.84 headless.
 ### App in headless Chrome (`app/test/selftest-browser.test.mjs`, 2)
 - in-page self-test **115/115** (v2's 113 with the CSP check updated for the relay origin, plus 2 new)
 - admin and overlay views boot with no uncaught errors
+
+
+### Lanes and YouTube lane: pure logic (`app/test/lanes.test.mjs`, 16; `app/test/playqueue.test.mjs`, 16)
+- default install = one lane `!q`; zero/invalid lane lists become the default lane; unique ids and commands, at most 8; prototype-name ids refused
+- command routing across 3 lanes (case-insensitive, prefix-safe, one lane per message); lane add/update/remove validation (unique, format, mod words, type fixed, never zero lanes)
+- per-lane rules: own spot per viewer per lane, replace in place, per-lane caps, closed, done/clear per lane; per-lane draw records and previous winners
+- migration v2 -> v3 (single queue becomes the default lane; v3 round trip; deleted-lane queues dropped; garbage playstate ignored; positions absent is safe)
+- replies name the lane only when given (`{lane}` or a suffix)
+- YouTube parsing: valid ids, 18 URL shapes, ~35 rejects (junk, look-alike hosts, user:pass@, ports, wrong lengths, trailing punctuation, percent-encoding, Cyrillic look-alike); YouTube lane joins (invalid ignored, per-viewer cap, replace in place, never the playing video, max queue, hold)
+- play-queue state machine with a fake player and fake clock: auto-advance, skip, remove (button and from another tab), error-skip with code, approval hold, max play time, pause/resume, blocked-autoplay click state, volume, player unavailable (nothing burned)
+- **quiet player:** 200 queue mutations / settings saves / syncs during playback = zero player load, stop, play or pause calls
+- persistence: position saved about every 5 s and on pause/skip/flush; reload mid-video restores entry + position (cued "Click to resume" for a tab, autoplay for OBS, paused kept); finished, removed and held entries never come back; empty queue
+- remote protocol (validated commands, status reflected back) and the one-player rule (overlay beats admin, lowest id among equals, stale ignored)
+
+### Lanes and YouTube lane: headless Chrome, network blocked (`app/test/lanes-browser.test.mjs`, 7)
+- page loads with no exceptions and no browser errors with zero, one and three lanes (tabs only with 3; routing through the real page; overlay shows 3 lane blocks, or 1 with `&lane=`; CSP unchanged without a YouTube lane)
+- YouTube lane renders thumbnail `<img>` markup (`i.ytimg.com`), a player container and the player frame (`youtube-nocookie.com/embed/<id>`, referrerpolicy set); the CSP is exactly the documented one; junk ignored; the only failed requests are the blocked YouTube ones
+- **iframe node identity unchanged** (and exactly one load) across 25 rounds of chat, reconnects, settings saves, tab switches, removals and storage events
+- reload resume in a real page (entry + position; a removed entry is not resurrected; empty queue)
+- remote protocol between an overlay (player) and a dock in one browser context: Skip, Volume, Remove from the dock act on the overlay and its state shows in the dock; an admin page asked to play locally does not start a second player and acts as a remote
 
 ### Relay unit, plain Node against the mock (`relay/test/unit`, 40)
 - **M5** `03-signature.test.mjs` (13): signed-string format; valid; tampered body; tampered id / timestamp; re-serialised body rejected; wrong key; replay (409); stale, future and stale-epoch (400, no key fetch); epoch accepted; each missing header; rotated key = exactly one refetch then success; flood of 25 bad signatures causes at most 1 key fetch; PEM raw / JSON envelope
@@ -76,7 +96,9 @@ Google Chrome 155.0.8059.84 headless.
 - **`wrangler dev`** itself: integration tests use Miniflare (the same workerd runtime wrangler dev uses) driven from Node, offline. `wrangler dev`, `wrangler login`, `wrangler deploy`, `wrangler secret put`, any tunnel: not run, by instruction.
 - **Cloudflare free-plan limits / real CPU accounting**, WAF rule: needs a deployment.
 - **Pusher (public feed) path against real Kick**: not re-run here; v2's live check earlier tonight is the evidence. Its code is unchanged apart from source selection.
+- **Real YouTube playback: NOT TESTED.** Nothing contacted YouTube (names blocked). Not verified against the live service: that the IFrame API script and player frame load under the stated CSP (the API script may need another host: the console names it), that an embed with `referrerpolicy="strict-origin-when-cross-origin"` plays from your page's origin, the real player state/error codes (0, 1, 2, 5, 100, 101, 150, 153) and autoplay behaviour, the "Click to start/resume" state in a real tab, volume, and that resuming at a saved position works. In the browser tests the player API fails to load by design, so the in-page "quiet player" check proves frame identity and a single load, while the no-load-calls proof is the fake-player test.
+- **OBS** with the YouTube lane (browser source autoplay, audio in the OBS mixer, the dock controlling the overlay across a real OBS profile): NOT TESTED; the dock/overlay protocol was tested between two pages of one headless Chrome context.
 - **OBS**: overlay in OBS's browser, OBS dock sharing storage with the overlay (needed for signed-in replies from inside OBS): UNVERIFIED.
 - **Browser keepalive unsubscribe on tab close** (`pagehide` + preflighted keepalive request): not exercised by the tests (sign-out and Disconnect paths are).
 - **Web Locks single-sender with two tabs in one browser**: logic present, not tested with two tabs.
-- Layout/visual checks at phone width.
+- Layout/visual checks at phone width, and of the lane tabs, lane editors, Now playing panel and the overlay with a video (no screenshots were reviewed).

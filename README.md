@@ -3,7 +3,8 @@
 A free, open-source chat queue for Kick streamers. Viewers type `!q` (plus a song,
 a game name, anything) in chat and land in a list you run from a web page or an
 OBS dock; an OBS overlay shows the queue on stream. Includes a verifiable giveaway
-draw, CSV export and optional mod commands.
+draw, CSV export and optional mod commands. Several queues ("lanes") are optional, and a
+**YouTube lane** plays the videos viewers request (`!yt` + the video's 11-character code), with no API key.
 
 ChatQ is one HTML file (`app/index.html`). It needs no account, no server and no
 build to use.
@@ -81,6 +82,107 @@ answers its own messages (recognised by Kick message id, an invisible marker,
 and "from the broadcaster with the same text"). If two ChatQ tabs are open in one
 browser, only one of them sends.
 
+## Lanes (several queues)
+
+A new install has **one lane** with the chat command `!q`, exactly the queue ChatQ always had. In *Lanes* (under
+Settings) you can add more. Each lane has its own **name**, its own **chat command** (starts with `!`, unique,
+not a mod command word while mod commands are on), a **type**, its own open/closed switch, its own caps and its
+own overlay visibility. At least one lane always exists; the first lane is the *default lane*.
+
+- Queue rules are per lane: one open spot per viewer **per lane** (typing the command again replaces the text in
+  place), done / remove / clear / pick random / the giveaway draw all act on the lane you are looking at (tabs
+  above the list appear when there is more than one lane). A draw records its lane; "exclude previous winners"
+  only looks at that lane's earlier draws.
+- Mod commands (when enabled) act on the default lane, or on the lane you name: `!next`, `!next songs`
+  (the lane's name, id or command all work), `!close yt`. `!pos` answers for the lane you are in, or `!pos songs`.
+- Replies (Kick sign-in + *Reply in chat*) name the lane **only when there is more than one**: either where the
+  template says `{lane}` or as a ` (Name)` suffix. Replies for different lanes are never merged into one message.
+- The overlay shows **all lanes** (those with *Show in the all-lanes overlay*), or one lane with `&lane=<id>`.
+  *Show it on stream (OBS)* has an "Overlay shows" choice that writes the URL for you. The OBS dock
+  (`?view=remote`) has the same lane tabs and controls.
+- Saved data moves to schema v3 on first load: your existing queue becomes the default lane's queue, settings keep
+  their values, and a copy of the old data is kept (`chatqueue_backup_v2`).
+
+## YouTube lane (keyless)
+
+Add a lane of type **YouTube** (suggested command `!yt`). Viewers type **`!yt` and the 11-character code from the
+video's address** (the part after `v=` in `youtube.com/watch?v=dQw4w9WgXcQ`, or after `youtu.be/`). Pasted links also
+work when chat lets them through: `watch?v=`, `youtu.be/`, `shorts/`, `embed/`, `live/`, with extra parameters. Anything
+that is not a valid id (`[A-Za-z0-9_-]{11}`, exactly 11, no trailing punctuation, only real YouTube hosts) is ignored
+silently.
+
+There is **no YouTube Data API, no API key, no search and no metadata service**. An entry shows the viewer name, the
+id and the thumbnail from `https://i.ytimg.com/vi/<id>/hqdefault.jpg`. No title is fetched. Playback is YouTube's own
+embedded player (IFrame Player API from `https://www.youtube.com/iframe_api`, frame on
+`https://www.youtube-nocookie.com/embed/<id>`).
+
+**Safety:** the videos are whatever your viewers send. You are responsible for what plays on your stream (copyright,
+Kick's and YouTube's rules). **Hold videos for my approval before they play** (lane setting, off by default) shows every
+request in the list with an *Approve* button and plays nothing until you approve it. Limits against spam: videos per
+viewer at a time (default 1: a new request replaces the viewer's waiting one, but never the video that is playing),
+max videos in the queue, and an optional max play time per video in minutes (0 = no limit; checked against the player's
+current time, no API needed).
+
+The player plays the first entry and **auto-advances** when a video ends; **Skip** (next), **Remove**, **Pause/Resume**
+and **Volume** are in the *Now playing* panel and in the OBS dock. A finished or skipped entry is marked done. A video
+that cannot be embedded, or any player error, shows "can't be played here" for a moment, is marked done and the next one
+starts by itself. Updates (new requests, removals, other lanes, settings, chat reconnects) never reload or restart the
+player: its frame is created once per lane and only the play-queue state machine (`app/src/youtube.js`) tells it to load,
+pause or stop, and only on explicit actions (a video ending, Skip, Remove of the playing entry, Pause/Resume, an error,
+the max play time).
+
+### Where it plays: the OBS overlay (recommended)
+
+The honest limit of a static page: **a normal Chrome tab and an OBS browser source are different browsers.** They
+cannot talk to each other (no shared storage, no BroadcastChannel) without a relay, which ChatQ deliberately does not
+need for this. So the **overlay is the player and the controls must be an OBS dock**, in the same OBS:
+
+1. Browser source, URL = the **Overlay URL** from *Show it on stream (OBS)* with *Overlay shows* set to your YouTube
+   lane. It looks like
+   `https://YOUR-CHATQ-PAGE/index.html?channel=YOU&lane=<id>&yt=1&player=1&admin=false&bg=transparent&...`
+   (`player=1` makes this overlay host the player; so does the lane setting *Play in the OBS overlay*). Size it as large as
+   you want the video on screen (16:9).
+2. In that browser source's properties: **Control audio via OBS: ON** (the video's sound then appears in OBS's Audio Mixer
+   and is controlled there), **Shutdown source when not visible: OFF**, **Refresh browser when scene becomes active: OFF**
+   (either of those two would stop or restart the video). OBS browser sources may autoplay with sound, so no click is
+   needed: the first video starts by itself and the queue auto-advances.
+3. Dock: *Docks, Custom Browser Docks*, URL = the **Controls URL** (`https://YOUR-CHATQ-PAGE/index.html?view=remote&yt=1`).
+   The dock gets Skip, Remove, Pause/Resume, Volume, Approve and the held list, sends them to the overlay over
+   `BroadcastChannel` (same OBS = same browser profile), and shows what the overlay reports: now playing, position,
+   errors. Lane settings (caps, hold, ...) are edited in the dock too.
+4. The overlay shows a compact *Now playing* line (requester, id) under the video and the next entries in its list.
+
+**Resume after a refresh, restart or reboot:** lanes, entries and settings live in the browser's storage; for the
+YouTube lane the now-playing entry, its position (saved about every 5 s and on pause, skip and when the page is hidden)
+and paused/playing are saved too. After a reload the same video comes back at that position and, in OBS, plays on by
+itself; in a normal tab browsers insist on a fresh click, so it shows **Click to resume** and then keeps auto-advancing.
+Finished entries are never replayed, and an entry removed in another tab while this one was closed does not come back.
+If storage is blocked ChatQ falls back to memory (nothing survives a reload; a notice says so).
+
+### Playing from a normal browser tab (no OBS)
+
+On the main page, *Now playing* has **Play in this browser**. Browsers block sound until you have clicked on the page, so
+it shows **Click to start the player** once; after that click auto-advance works. If an overlay in the same browser
+already announces a player, the page does **not** start a second one and acts as a remote instead (one player per browser:
+an overlay beats an admin page).
+
+### Content security policy
+
+ChatQ writes its own strict CSP. Without a YouTube lane it is exactly what it was before lanes. **Only when a saved lane
+has type YouTube (or the URL has `yt=1`)** it adds three things and nothing else:
+
+```
+default-src 'none'; script-src 'unsafe-inline' https://www.youtube.com; style-src 'unsafe-inline';
+connect-src https://kick.com wss://ws-us2.pusher.com [your own key worker / relay origins, if configured];
+frame-src https://www.youtube-nocookie.com https://www.youtube.com; img-src data: https://i.ytimg.com;
+base-uri 'none'; form-action 'none'
+```
+
+(`script-src` +`https://www.youtube.com` for the IFrame API script, `frame-src` for the player, `img-src` +`https://i.ytimg.com`
+for thumbnails.) A policy cannot change after load: if you add a YouTube lane to a page that is already open, a notice asks
+you to reload that page and the OBS overlay. Whether the API script also needs other hosts was **not** checked against live
+YouTube (see TEST-RESULTS.md); if the player never starts, the browser console names the blocked host.
+
 ## The honest token statement
 
 With sign-in, your Kick tokens are stored **in your browser only** (localStorage
@@ -98,7 +200,8 @@ free Cloudflare account ([SELF-HOST.md](SELF-HOST.md)).
 
 ```
 app/            ChatQ page. index.html is built from app/src by app/build.mjs (one file, no dependencies)
-  src/          core.js (queue), replies.js (reply logic), kick-relay-client.js (sign-in), app.js (UI)
+  src/          core.js (queue, lanes, YouTube ids), replies.js (reply logic), youtube.js (play-queue state machine),
+                kick-relay-client.js (sign-in), app.js (UI)
   test/         unit tests + in-page self-test in headless Chrome
 relay/          Cloudflare Worker + Hub Durable Object (SQLite), wrangler.toml with placeholders only
   test/         unit tests (Node) and integration tests (Miniflare + mock Kick + headless Chrome)
