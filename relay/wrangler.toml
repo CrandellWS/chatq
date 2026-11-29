@@ -1,0 +1,53 @@
+# wrangler.toml for the ChatQ Kick relay Worker.
+# Every app-specific value below is a PLACEHOLDER. Put your real values in an
+# untracked copy (wrangler.local.toml, ignored by git) and deploy with
+#   npx wrangler deploy --config wrangler.local.toml
+# The client secret is NEVER put in any file:
+#   npx wrangler secret put KICK_CLIENT_SECRET --config wrangler.local.toml
+name = "chatq-relay"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+workers_dev = true
+send_metrics = false
+
+# No Workers Logs / tail persistence by default (the code logs nothing anyway).
+[observability]
+enabled = false
+
+[vars]
+KICK_CLIENT_ID = "your-kick-client-id"
+REDIRECT_URI = "https://chatq.example.invalid/index.html"
+ALLOWED_ORIGINS = "https://chatq.example.invalid"
+SUBSCRIBE_MODE = "proxy"
+# Server-side switch for sending chat (replies). OFF by default. Set to "1" to
+# allow /send for tokens that ALSO carry the chat:write scope.
+SEND_ENABLED = "0"
+# KICK_ID_BASE / KICK_API_BASE are pinned to id.kick.com / api.kick.com.
+# A different value is refused unless KICK_TEST_HOSTS = "1" AND it is a
+# loopback URL (local tests only). Never set KICK_TEST_HOSTS in production.
+PUBLIC_KEY_TTL_SECONDS = 3600
+PUBLIC_KEY_REFETCH_MIN_SECONDS = 60
+REPLAY_WINDOW_SECONDS = 300
+MAX_AUTH_BODY_BYTES = 4096
+MAX_WEBHOOK_BODY_BYTES = 65536
+RL_AUTH_PER_MIN = 20
+RL_API_PER_MIN = 60
+RL_WS_PER_MIN = 30
+RL_SUBSCRIBE_PER_MIN = 10
+RL_SEND_PER_MIN = 30
+RL_WEBHOOK_BAD_PER_MIN = 30
+FANOUT_MAX_PER_SEC = 20
+MAX_SOCKETS_PER_BROADCASTER = 5
+MAX_PENDING_SOCKETS = 10
+MAX_PENDING_PER_IP = 2
+BOUND_MAX_SECONDS = 3600
+AUTH_DEADLINE_MS = 5000
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+# Free plan: Durable Objects must be SQLite-backed.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]
