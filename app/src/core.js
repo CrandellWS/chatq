@@ -121,7 +121,7 @@
     function validId(id) { return typeof id === 'string' && /^[a-z0-9_-]{1,24}$/.test(id) && id !== '__proto__' && id !== 'constructor' && id !== 'prototype'; }
     function defaultLane(over) {
       return Object.assign({ id: DEFAULT_LANE_ID, name: 'Queue', command: '!q', type: 'text', open: true, maxEntries: MAX_ENTRIES_CAP,
-        textMode: true, overlay: true, perViewer: 1, hold: false, maxPlayMins: 0, playInOverlay: false }, over || {});
+        textMode: true, overlay: true, perViewer: 1, hold: false, maxPlayMins: 0, playInOverlay: false, volume: 100 }, over || {});
     }
     function typeDefaults(type) {
       return type === 'youtube' ? { name: 'YouTube', command: '!yt', type: 'youtube', maxEntries: 50, textMode: false } : { name: 'Queue', command: '!q', type: 'text' };
@@ -141,6 +141,7 @@
         perViewer: type === 'youtube' ? clampInt(raw.perViewer, 1, 10, 1) : 1,
         hold: type === 'youtube' && raw.hold === true,
         maxPlayMins: type === 'youtube' ? clampInt(raw.maxPlayMins, 0, 600, 0) : 0,
+        volume: type === 'youtube' ? clampInt(raw.volume, 0, 100, 100) : 100,
         playInOverlay: type === 'youtube' && raw.playInOverlay === true
       };
     }
@@ -198,7 +199,9 @@
       const type = spec && spec.type === 'youtube' ? 'youtube' : 'text';
       const err = checkLaneCommand(settings, spec && spec.command);
       if (err) return { ok: false, error: err };
-      const lane = sanitizeLane(Object.assign(defaultLane(typeDefaults(type)), { id: laneId(), type: type }, spec, { id: laneId(), command: normalizeCommand(spec.command) }));
+      let id = validId(spec && spec.id) ? spec.id : laneId();
+      while (settings.lanes.some(function (l) { return l.id === id; })) id = laneId();
+      const lane = sanitizeLane(Object.assign(defaultLane(typeDefaults(type)), spec, { id: id, type: type, command: normalizeCommand(spec.command) }));
       if (!lane) return { ok: false, error: 'Could not add that lane.' };
       return { ok: true, lane: lane, lanes: settings.lanes.concat([lane]) };
     }
@@ -730,7 +733,7 @@
       const r = isObj(raw) ? raw : {};
       const lines = (Array.isArray(r.lines) ? r.lines : []).filter(function (l) { return isObj(l) && typeof l.text === 'string'; })
         .map(function (l) { return { at: Number.isFinite(l.at) ? l.at : 0, text: cleanText(l.text, 160) }; }).slice(-MODLOG_KEEP);
-      return { lines: lines, clearArmedAt: Number.isFinite(r.clearArmedAt) ? r.clearArmedAt : 0 };
+      return { lines: lines, clearArmedAt: Number.isFinite(r.clearArmedAt) ? r.clearArmedAt : 0, clearArmedLane: validId(r.clearArmedLane) ? r.clearArmedLane : '' };
     }
     function addModLog(log, now, text) { log.lines.push({ at: now, text: cleanText(text, 160) }); if (log.lines.length > MODLOG_KEEP) log.lines.splice(0, log.lines.length - MODLOG_KEEP); }
 
@@ -772,7 +775,7 @@
       sanitizeModlog: sanitizeModlog, addModLog: addModLog, describeShape: describeShape,
       // v3 lanes + YouTube
       DEFAULT_LANE_ID: DEFAULT_LANE_ID, MAX_LANES: MAX_LANES, validId: validId, defaultLane: defaultLane, sanitizeLane: sanitizeLane, sanitizeLanes: sanitizeLanes,
-      findLane: findLane, routeCommand: routeCommand, commandArg: commandArg, checkLaneCommand: checkLaneCommand, addLane: addLane, updateLane: updateLane, removeLane: removeLane,
+      findLane: findLane, newLaneId: laneId, routeCommand: routeCommand, commandArg: commandArg, checkLaneCommand: checkLaneCommand, addLane: addLane, updateLane: updateLane, removeLane: removeLane,
       parseVideoId: parseVideoId, thumbUrl: thumbUrl, sanitizeQueues: sanitizeQueues, sanitizePlaystate: sanitizePlaystate, markStarted: markStarted, setHeld: setHeld, addVideo: addVideo
     };
   })();

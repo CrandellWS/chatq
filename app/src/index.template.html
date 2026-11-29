@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- Tight CSP: no third-party scripts, no fonts, no images. The only network the page may use is
+<!-- Tight CSP: no third-party scripts, no fonts, no images, UNLESS a YouTube lane exists (see below). The only network the page may use is
      Kick's channel lookup (https://kick.com), Pusher's us2 WebSocket and, ONLY when you configured them,
      the origin of your own optional key worker (keyUrl) and of the optional sign-in relay (relayUrl,
      https:// and wss:// for that one origin; http:// and ws:// only for a loopback test relay).
@@ -12,12 +12,15 @@
      ?keyUrl= is in the URL or a keyUrl is saved in Settings (same for ?relay= / a saved relay URL; a relay
      from the URL is still only USED after you confirm it). If anything here fails, the fixed policy is
      written without any keyUrl origin. Self-hosters who prefer a static tag can replace this script with
-     one <meta http-equiv="Content-Security-Policy" content="..."> line (see README, "Key worker"). -->
+     one <meta http-equiv="Content-Security-Policy" content="..."> line (see README, "Key worker").
+     YouTube lane: ONLY when a saved lane has type "youtube" (or the URL has yt=1) the policy also allows the IFrame
+     API script (script-src https://www.youtube.com), the player frame (frame-src https://www.youtube-nocookie.com
+     https://www.youtube.com) and thumbnails (img-src https://i.ytimg.com). Nothing else. Without a YouTube lane the
+     policy is byte for byte the one it was before lanes existed. -->
 <script>
 'use strict';
 (function () {
-  var BASE = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com";
-  var TAIL = "; img-src data:; base-uri 'none'; form-action 'none'";
+  var yt = false;
   var origins = [];
   var relay = [];
   function addRelay(u) {
@@ -47,13 +50,19 @@
     var saved = null;
     try { saved = JSON.parse(window.localStorage.getItem('chatqueue_settings') || 'null'); } catch (e) { saved = null; }
     if (saved && typeof saved === 'object') add(saved.keyUrl);
+    if (new URLSearchParams(location.search).get('yt') === '1') yt = true;
+    if (saved && Array.isArray(saved.lanes)) saved.lanes.forEach(function (l) { if (l && l.type === 'youtube') yt = true; });
     addRelay(new URLSearchParams(location.search).get('relay'));
     if (saved && typeof saved === 'object') addRelay(saved.relayUrl);
-  } catch (e) { origins = []; relay = []; }
+  } catch (e) { origins = []; relay = []; yt = false; }
   var extra = origins.concat(relay);
   var m = document.createElement('meta');
   m.httpEquiv = 'Content-Security-Policy';
-  m.content = BASE + (extra.length ? ' ' + extra.join(' ') : '') + TAIL;
+  m.content = "default-src 'none'; script-src 'unsafe-inline'" + (yt ? ' https://www.youtube.com' : '') +
+    "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (extra.length ? ' ' + extra.join(' ') : '') +
+    (yt ? '; frame-src https://www.youtube-nocookie.com https://www.youtube.com' : '') +
+    '; img-src data:' + (yt ? ' https://i.ytimg.com' : '') + "; base-uri 'none'; form-action 'none'";
+  window.__chatqYt = yt; // the app only loads the YouTube player if this policy allows it
   document.head.appendChild(m);
   window.__chatqKeyOrigins = origins.slice(); // read by the app: a keyUrl is only fetched if its origin is allowed here
   window.__chatqRelayOrigins = relay.filter(function (x) { return /^https?:/.test(x); }); // same for the relay
@@ -180,6 +189,26 @@ textarea{font:inherit;color:inherit;width:100%;max-width:100%;min-height:6em;pad
 .tplgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 12px;margin-top:8px}
 .panel h3{margin:14px 0 4px;font-size:1rem}
 
+/* ---------- lanes and the YouTube lane ---------- */
+.lanetabs{display:flex;flex-wrap:wrap;gap:6px;margin:.4em 0}
+.lanetabs .btn[aria-selected="true"]{background:var(--accent2);color:#fff;border-color:transparent}
+.thumb{width:96px;height:54px;object-fit:cover;border-radius:6px;background:var(--panel);display:block}
+.row.hasthumb{grid-template-columns:auto auto 1fr auto}
+.row.held{border-color:var(--warn)}
+.tag.warn{background:var(--warn);color:#111}
+.ytbox h2{margin:0 0 .4em;font-size:1.1rem}
+.ytstage{position:relative;width:100%;max-width:640px;aspect-ratio:16/9;background:#000;border-radius:10px;overflow:hidden}
+.ytstage iframe,.ytframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.ytmsg{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;color:#fff;padding:1em;background:rgba(0,0,0,.55);font-weight:700}
+.ytnow{display:flex;gap:10px;align-items:center;margin:.6em 0;min-width:0}
+.ytnow .who{min-width:0;overflow-wrap:anywhere}
+.ytctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.ytctl input[type=range]{width:140px}
+.laneed{border:1px solid var(--line);border-radius:10px;padding:10px;margin:8px 0;background:var(--panel2)}
+.laneed h4{margin:0 0 6px;font-size:.95rem}
+.laneed .grid{margin-top:6px}
+.safety{border-left:4px solid var(--warn);padding:.4em .7em;background:var(--panel2);border-radius:8px;font-size:.9rem;margin:.6em 0}
+
 /* ---------- overlay ---------- */
 html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 .overlay{--rows:8;position:relative;height:100vh;width:100vw;overflow:hidden;padding:.5em .7em;display:flex;flex-direction:column;
@@ -199,6 +228,14 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 .ov-row .text{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--muted);unicode-bidi:isolate}
 .ov-row.picked{border-color:var(--accent);background:rgba(83,252,24,.25);background:color-mix(in srgb,var(--accent) 22%,var(--panel))}
 .ov-row.picked .text{color:var(--text)}
+.ov-lane+.ov-lane{margin-top:.6em}
+.ov-row .othumb{height:1.5em;width:auto;aspect-ratio:16/9;object-fit:cover;border-radius:.2em;align-self:center}
+.ov-row.now{border-color:var(--accent2)}
+.ov-player{margin:.2em 0 .4em}
+.ov-stage{position:relative;width:min(100%,calc(34vh * 16 / 9));aspect-ratio:16/9;background:#000;border-radius:.4em;overflow:hidden}
+.ov-stage .ytframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.ov-now{font-size:.8em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.15em}
+.ov-click{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;color:#fff;background:rgba(0,0,0,.6);font-weight:700;padding:.5em;text-shadow:none}
 .ov-more,.ov-err{font-size:.8em;color:var(--muted);padding:.15em .45em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ov-err{color:var(--bad)}
 /* winner banner: sized from the viewport (not from the row count) so it stays big and readable */
@@ -255,12 +292,15 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 
   <div id="notice" class="notice" role="status" aria-live="polite"></div>
 
+  <div id="ytPlayers"></div>
+
   <section class="panel" aria-labelledby="queueHeading">
     <div class="toolbar">
       <h2 id="queueHeading">Queue <span class="count" id="openCount">0</span></h2>
       <button id="pickBtn" type="button" class="btn">Pick random</button>
       <button id="clearAllBtn" type="button" class="btn danger">Clear all</button>
     </div>
+    <div id="laneTabs" class="lanetabs" role="tablist" aria-label="Lanes" hidden></div>
     <p class="hint" id="cmdHint"></p>
     <ol id="list" class="list" aria-label="Open entries"></ol>
     <p id="emptyMsg" class="empty">No one in the queue yet.</p>
@@ -367,22 +407,26 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     <details style="margin-top:8px"><summary class="hint" style="cursor:pointer">Reply log</summary><ol id="replyLog" class="modlog" aria-label="Reply log"></ol></details>
   </details>
 
+  <details class="panel" id="lanesBox">
+    <summary>Lanes (several queues) <span class="count" id="laneCount">1</span></summary>
+    <p class="hint">Each lane is its own queue with its own chat command, its own open/closed switch and caps. One open spot per viewer per lane. A new install has one lane, <code>!q</code>. A lane of type <b>YouTube</b> takes a video id or link and plays it (see below).</p>
+    <div id="laneEditors"></div>
+    <form id="laneAddForm" class="addform" autocomplete="off">
+      <label for="laneAddName" class="vh">Lane name</label>
+      <input id="laneAddName" type="text" placeholder="Lane name" maxlength="24">
+      <label for="laneAddCmd" class="vh">Lane chat command</label>
+      <input id="laneAddCmd" type="text" placeholder="!command" maxlength="25" spellcheck="false" autocapitalize="off">
+      <label for="laneAddType" class="vh">Lane type</label>
+      <select id="laneAddType"><option value="text">Text queue (songs, games, anything)</option><option value="youtube">YouTube videos</option></select>
+      <button type="submit" class="btn">Add lane</button>
+    </form>
+    <span class="err" id="laneAddErr" aria-live="polite"></span>
+    <p class="safety" id="ytSafety">YouTube lane: viewers choose what plays. You are responsible for what plays on your stream (copyright, Kick and YouTube rules). Turn on <b>Hold videos for my approval</b> to see every request before it can play. ChatQ uses no YouTube API key and fetches no titles: it shows the requester, the 11-character video id and the thumbnail, and plays through YouTube's own embedded player. Some videos cannot be embedded; those are skipped.</p>
+  </details>
+
   <details class="panel" id="settingsBox">
     <summary>Settings</summary>
     <div class="grid">
-      <div class="field">
-        <label for="setCommand">Join command</label>
-        <input id="setCommand" type="text" spellcheck="false" autocapitalize="off" maxlength="25">
-        <span class="err" id="setCommandErr" aria-live="polite"></span>
-      </div>
-      <div class="field">
-        <label for="setTitle">Queue title (shown on overlay)</label>
-        <input id="setTitle" type="text" maxlength="40">
-      </div>
-      <div class="field">
-        <label for="setMax">Max people in queue</label>
-        <input id="setMax" type="number" min="1" max="500" inputmode="numeric">
-      </div>
       <div class="field">
         <label for="setRows">Overlay rows</label>
         <input id="setRows" type="number" min="1" max="30" inputmode="numeric">
@@ -390,10 +434,6 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       <div class="field">
         <label for="setTheme">Theme</label>
         <select id="setTheme"><option value="dark">Dark</option><option value="light">Light</option></select>
-      </div>
-      <div class="field check">
-        <input id="setTextMode" type="checkbox">
-        <label for="setTextMode">Keep what viewers type (off = names only)</label>
       </div>
       <div class="field">
         <label for="setRoom">Chatroom ID (optional, skips lookup)</label>
@@ -426,6 +466,10 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 
   <section class="panel" id="obsBox" aria-labelledby="obsHeading">
     <h2 id="obsHeading" style="margin:0 0 .4em;font-size:1.1rem">Show it on stream (OBS)</h2>
+    <div class="field" id="ovLaneBox" hidden style="max-width:360px;margin-bottom:.6em">
+      <label for="ovLaneSel">Overlay shows</label>
+      <select id="ovLaneSel"></select>
+    </div>
     <label for="overlayUrl" class="hint" style="display:block;margin:0">Overlay URL (OBS Browser Source)</label>
     <div class="urlrow"><input id="overlayUrl" type="text" readonly><button type="button" class="btn small" data-copy="overlayUrl">Copy</button></div>
     <label for="remoteUrl" class="hint" style="display:block;margin:0">Controls URL (OBS Custom Browser Dock)</label>
@@ -445,13 +489,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 </main>
 
 <div id="overlay" class="overlay" hidden aria-live="polite">
-  <div class="ov-head">
-    <span class="ov-title" id="ovTitle">Queue</span>
-    <span class="ov-state" id="ovState">OPEN</span>
-    <span class="ov-hint" id="ovHint"></span>
-  </div>
-  <ol class="ov-list" id="ovList"></ol>
-  <div class="ov-more" id="ovMore" hidden></div>
+  <div id="ovLanes"></div>
   <div class="ov-err" id="ovErr" hidden></div>
   <div class="ov-banner" id="ovBanner" hidden role="status">
     <div class="ovb-label" id="ovbLabel">WINNER</div>
@@ -472,6 +510,9 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 </script>
 <script id="chatq-core">
 /*@inline src/core.js*/
+</script>
+<script id="chatq-youtube">
+/*@inline src/youtube.js*/
 </script>
 <script id="kick-relay-client">
 /*@inline src/kick-relay-client.js*/

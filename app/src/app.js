@@ -16,12 +16,15 @@
   const LOOKUP_TIMEOUT_MS = 15000;
   const NO_MSG_WARN_MS = 90000;     // subscribed but silent this long -> warn
   const README_KEY_URL = 'README.md#kick-chat-key-when-it-rotates';
-  const APP_VERSION = '3.0.0';
+  const APP_VERSION = '3.1.0';
+  const YT_SETTLE_MS = 2500;        // an admin page waits this long for an overlay player to announce itself before it may play
+  const YT_API_TIMEOUT_MS = 20000;  // the YouTube IFrame API script must load within this
   const KEY_FETCH_TIMEOUT_MS = 10000; // optional key worker request
   const MOD_RATE_MS = 1000;         // each mod command at most once per second (per listening page)
   const CLEAR_ARM_MS = 10000;       // "!clear" must come twice within this window
 
   const Core = window.ChatQueueCore;
+  const YTM = window.ChatQYouTube;
   const SCHEMA = Core.CONST.SCHEMA;
   const DRAW_MAX_WINNERS = Core.CONST.DRAW_MAX_WINNERS;
   const DRAW_USERS_KEEP = Core.CONST.DRAW_USERS_KEEP;
@@ -470,7 +473,9 @@
 
   const S = {
     settings: Core.sanitizeSettings(null),
-    queue: Core.sanitizeQueue(null),
+    queues: Core.sanitizeQueues(null, Core.sanitizeSettings(null).lanes),
+    playstate: Core.sanitizePlaystate(null),
+    peers: {},                  // player announcements from other pages: hostId -> { role, at, lanes }
     draws: Core.sanitizeDraws(null),
     modlog: Core.sanitizeModlog(null),
     status: { lookup: { state: 'idle', detail: '' }, socket: { state: 'idle', detail: '' }, sub: { state: 'idle', detail: '' }, msgs: 0 },
@@ -492,35 +497,57 @@
   let lastTargetSig = '';
   let drawBusy = false;
 
-  const STORE_KEYS = ['settings', 'entries', 'picked', 'seen', 'draws', 'modlog'];
+  const STORE_KEYS = ['settings', 'entries', 'picked', 'seen', 'queues', 'draws', 'modlog', 'playstate'];
+  const BACKUP_KEYS = ['settings', 'entries', 'picked', 'seen', 'queues', 'draws', 'modlog'];
   // Loads everything through Core.migrate. If old (v1) or unreadable data was found, the original text is
   // copied once to chatqueue_backup_v1 and the upgraded v2 data is written back right away.
   function loadAll() {
     const raw = {};
     STORE_KEYS.forEach(function (k) { raw[k] = Store.read(k); });
     const m = Core.migrate(raw);
-    S.settings = m.settings; S.queue = m.queue; S.draws = m.draws; S.modlog = m.modlog;
+    S.settings = m.settings; S.queues = m.queues; S.draws = m.draws; S.modlog = m.modlog; S.playstate = m.playstate;
     const rep = m.report;
     if (rep.needsWrite) {
-      if (Store.getRaw('backup_v1') === null) {
+      const vs = Object.keys(rep.versions).map(function (k) { return rep.versions[k]; });
+      const bname = vs.some(function (v) { return v === 1 || v === -1; }) ? 'backup_v1' : 'backup_v2';
+      if (Store.getRaw(bname) === null) {
         const b = { at: Date.now(), versions: rep.versions };
-        STORE_KEYS.forEach(function (k) { b[k] = Store.getRaw(k); });
-        Store.set('backup_v1', b);
+        BACKUP_KEYS.forEach(function (k) { b[k] = Store.getRaw(k); });
+        Store.set(bname, b);
       }
       saveAll();
-      S.notices.migrate = { level: rep.dropped ? 'warn' : 'info', text: 'Upgraded saved data to ChatQ v2 format (' + rep.kept + ' entries kept' +
-        (rep.dropped ? ', ' + rep.dropped + ' unreadable item(s) dropped' : '') + '). The old data was copied to chatqueue_backup_v1.' };
+      S.notices.migrate = { level: rep.dropped ? 'warn' : 'info', text: 'Upgraded saved data to ChatQ v3 format (lanes; ' + rep.kept + ' entries kept' +
+        (rep.dropped ? ', ' + rep.dropped + ' unreadable item(s) dropped' : '') + '). The old data was copied to chatqueue_' + bname + '.' };
     }
     if (rep.newer.length && !S.notices.newer) S.notices.newer = { level: 'warn', text: 'Saved data comes from a newer ChatQ version; this version reads what it can.' };
   }
   function saveAll() {
     Store.set('settings', S.settings);
-    Store.set('entries', { v: SCHEMA, entries: S.queue.entries });
-    Store.set('picked', { v: SCHEMA, id: S.queue.picked });
-    Store.set('seen', { v: SCHEMA, ids: S.queue.seen });
+    const ql = {};
+    lanes().forEach(function (l) { const q = Q(l.id); ql[l.id] = { entries: q.entries, picked: q.picked, seen: q.seen }; });
+    Store.set('queues', { v: SCHEMA, lanes: ql });
     Store.set('draws', { v: SCHEMA, draws: S.draws.draws, banner: S.draws.banner });
-    Store.set('modlog', { v: SCHEMA, lines: S.modlog.lines, clearArmedAt: S.modlog.clearArmedAt });
+    Store.set('modlog', { v: SCHEMA, lines: S.modlog.lines, clearArmedAt: S.modlog.clearArmedAt, clearArmedLane: S.modlog.clearArmedLane });
   }
+  // ---- lanes ----
+  function lanes() { return S.settings.lanes; }
+  function laneById(id) { return lanes().find(function (l) { return l.id === id; }) || null; }
+  function defLane() { return lanes()[0]; }
+  function Q(id) { return S.queues[id] || (S.queues[id] = Core.sanitizeQueue(null)); }
+  function multi() { return lanes().length > 1; }
+  // The lane a command is for: the one it names; the default lane when it names none; null if it names one that does not exist
+  // (so a stale command from another page can never hit the wrong lane).
+  function laneStrict(cmd) {
+    if (cmd && cmd.lane != null) return laneById(String(cmd.lane));
+    return defLane();
+  }
+  function setLanes(s, newLanes) { s.settings = Core.sanitizeSettings(Object.assign({}, s.settings, { lanes: newLanes })); }
+  function patchLane(s, id, patch) {
+    const r = Core.updateLane(s.settings, id, patch);
+    if (r.ok) setLanes(s, r.lanes);
+    return r;
+  }
+  function laneInfo(l) { return { lane: l.id, laneName: multi() ? l.name : '' }; }
   // Read-modify-write so several tabs converge (last writer wins, but nobody writes a stale copy).
   function mutate(fn) {
     loadAll();
@@ -547,49 +574,94 @@
       if (Date.now() - S.lastHostAt > 15000) setNotice('remote', 'bad', 'No overlay answered. Controls only work in the same browser as the overlay: add this page as an OBS Custom Browser Dock in the OBS that has the overlay.');
       return;
     }
+    // A yt control from a page that does not host the player: tell the page that does (same browser, over the channel).
+    if (cmd && cmd.op === 'yt' && !ctrls[cmd.lane] && bc && cmd.a !== 'approve' && cmd.a !== 'approveAll') { try { bc.postMessage({ t: 'cmd', cmd: cmd }); } catch (e) { /* ignore */ } }
     applyCmd(cmd);
   }
 
   function applyCmd(cmd) {
     if (!cmd || typeof cmd !== 'object') return;
     const now = Date.now();
+    const lane = laneStrict(cmd);
     switch (cmd.op) {
-      case 'done': mutate(function (s) { Core.markDone(s.queue, String(cmd.id), now); }); break;
-      case 'remove': mutate(function (s) { Core.removeEntry(s.queue, String(cmd.id)); }); break;
-      case 'clearAll': mutate(function (s) { Core.clearAll(s.queue); }); break;
-      case 'clearDone': mutate(function (s) { Core.clearDone(s.queue); }); break;
+      case 'done': if (lane) mutate(function () { Core.markDone(Q(lane.id), String(cmd.id), now); }); break;
+      case 'remove': if (lane) mutate(function () { Core.removeEntry(Q(lane.id), String(cmd.id)); }); break;
+      case 'approve': if (lane) mutate(function () { Core.setHeld(Q(lane.id), String(cmd.id), false); }); break;
+      case 'clearAll': if (lane) mutate(function () { Core.clearAll(Q(lane.id)); }); break;
+      case 'clearDone': if (lane) mutate(function () { Core.clearDone(Q(lane.id)); }); break;
       case 'pick': {
-        const ok = mutate(function (s) { return Core.setPicked(s.queue, cmd.id == null ? null : String(cmd.id)); });
+        if (!lane) break;
+        const ok = mutate(function () { return Core.setPicked(Q(lane.id), cmd.id == null ? null : String(cmd.id)); });
         if (ok && cmd.announce === true && cmd.id != null) {
-          const picked = S.queue.entries.find(function (x) { return x.id === String(cmd.id); });
-          if (picked) queueReply({ kind: 'picked', user: picked.user });
+          const picked = Q(lane.id).entries.find(function (x) { return x.id === String(cmd.id); });
+          if (picked) queueReply(Object.assign({ kind: 'picked', user: picked.user }, laneInfo(lane)));
         }
         break;
       }
-      case 'open': mutate(function (s) { s.settings.open = !!cmd.value; }); break;
+      case 'open': if (lane) mutate(function (s) { patchLane(s, lane.id, { open: !!cmd.value }); }); break;
       case 'add':
-        mutate(function (s) { Core.addEntry(s.queue, s.settings, { user: cmd.user, text: cmd.text, id: cmd.id, manual: true }, now); });
+        if (lane) mutate(function () { Core.addEntry(Q(lane.id), laneById(lane.id), { user: cmd.user, text: cmd.text, id: cmd.id, manual: true }, now); });
         break;
+      case 'laneAdd': {
+        const spec = cmd.spec && typeof cmd.spec === 'object' ? cmd.spec : {};
+        const r = mutate(function (s) {
+          const x = Core.addLane(s.settings, { id: spec.id, name: spec.name, command: spec.command, type: spec.type });
+          if (x.ok) { setLanes(s, x.lanes); Q(x.lane.id); }
+          return x;
+        });
+        setNotice('lane', r.ok ? null : 'warn', r.ok ? '' : r.error);
+        if (!r.ok) setTimeout(function () { setNotice('lane', null); }, 8000);
+        syncConnection();
+        break;
+      }
+      case 'laneSet': {
+        const r = mutate(function (s) { return patchLane(s, String(cmd.id), cmd.patch); });
+        setNotice('lane', r.ok ? null : 'warn', r.ok ? '' : r.error);
+        if (!r.ok) setTimeout(function () { setNotice('lane', null); }, 8000);
+        break;
+      }
+      case 'laneDel': {
+        const id = String(cmd.id);
+        const r = mutate(function (s) {
+          const x = Core.removeLane(s.settings, id);
+          if (x.ok) { setLanes(s, x.lanes); delete s.queues[id]; }
+          return x;
+        });
+        if (!r.ok) setNotice('lane', 'warn', r.error);
+        else dropPlay(id);
+        break;
+      }
+      case 'yt': {
+        const c = YTM.cleanRemoteCommand(cmd);
+        if (!c || !laneById(c.lane)) break;
+        if (c.a === 'approve') { mutate(function () { Core.setHeld(Q(c.lane), c.id, false); }); break; }
+        if (c.a === 'approveAll') { mutate(function () { Q(c.lane).entries.forEach(function (e) { if (e.status === 'open') e.held = false; }); }); break; }
+        const ctl = ctrls[c.lane];
+        if (!ctl) break; // this page does not host that player (the page that does will act on the same message)
+        if (c.a === 'skip') ctl.skip();
+        else if (c.a === 'remove') ctl.remove();
+        else if (c.a === 'pause') ctl.pause();
+        else if (c.a === 'resume' || c.a === 'start') ctl.start();
+        else if (c.a === 'volume') { ctl.setVolume(c.v); mutate(function (s) { patchLane(s, c.lane, { volume: c.v }); }); }
+        break;
+      }
       case 'settings': {
         const patch = cmd.patch && typeof cmd.patch === 'object' ? cmd.patch : {};
         mutate(function (s) {
           const merged = Object.assign({}, s.settings);
-          ['command', 'maxEntries', 'textMode', 'overlayCount', 'theme', 'title', 'key', 'roomId', 'channel',
+          ['overlayCount', 'theme', 'key', 'roomId', 'channel',
             'keyUrl', 'modCommands', 'drawCount', 'drawExclude', 'bannerSecs', 'chatSource', 'relayUrl', 'replies', 'replyTpl', 'replyClosed'].forEach(function (k) {
             if (Object.prototype.hasOwnProperty.call(patch, k)) merged[k] = patch[k];
           });
-          // reject a join command that collides with a mod command while mod commands are on
-          if (merged.modCommands && Core.modCollision(Core.normalizeCommand(merged.command) || '')) {
-            if (Object.prototype.hasOwnProperty.call(patch, 'command')) merged.command = s.settings.command;
-            else merged.modCommands = false;
-          }
+          // mod commands cannot be on while any lane command is a mod command word
+          if (merged.modCommands && merged.lanes.some(function (l) { return Core.modCollision(l.command); })) merged.modCommands = false;
           s.settings = Core.sanitizeSettings(merged);
         });
         syncConnection();
         refreshRelayInfo();
         break;
       }
-      case 'draw': runDraw('streamer'); break;
+      case 'draw': if (lane) runDraw('streamer', lane.id); break;
       case 'banner':
         mutate(function (s) {
           if (!s.draws.banner) return;
@@ -683,28 +755,36 @@
     // Never react to ChatQ's own replies (by message id, marker, or broadcaster + same text).
     if (selfGuard.isOwn(ev)) return;
     if (S.settings.modCommands) {
-      const word = Core.parseModCommand(ev.text, S.settings.command);
+      const word = Core.parseModCommand(ev.text, defLane().command);
       if (word) { onModCommand(word, ev); return; } // a mod command is never also a join
     }
     const replying = ev.via === 'relay' && S.settings.replies;
     const msgId = ev.id ? ev.platform + ':' + ev.id : null;
-    if (replying && S.settings.command.toLowerCase() !== POS_COMMAND && Core.matchCommand(ev.text, POS_COMMAND) !== null) {
+    const posFree = lanes().every(function (l) { return l.command.toLowerCase() !== POS_COMMAND; });
+    if (replying && posFree && Core.matchCommand(ev.text, POS_COMMAND) !== null) {
       // !pos changes nothing; the shared "seen" list makes sure only one listening page answers it.
-      const first = mutate(function (s) { return msgId ? Core.markSeen(s.queue, msgId) : true; });
+      const first = mutate(function () { return msgId ? Core.markSeen(Q(defLane().id), msgId) : true; });
       if (!first) return;
       const user = Core.cleanUser(ev.user);
-      const inQueue = Core.openEntries(S.queue).some(function (e) { return e.user.toLowerCase() === user.toLowerCase(); });
-      queueReply({ kind: inQueue ? 'pos' : 'notin', user: user });
+      const arg = Core.commandArg(ev.text);
+      const named = arg ? Core.findLane(S.settings, arg) : null;
+      const cand = named ? [named] : lanes();
+      const found = cand.find(function (l) { return Core.openEntries(Q(l.id)).some(function (e) { return e.user.toLowerCase() === user.toLowerCase(); }); });
+      queueReply(Object.assign({ kind: found ? 'pos' : 'notin', user: user }, laneInfo(found || cand[0])));
       return;
     }
-    const rest = Core.matchCommand(ev.text, S.settings.command);
-    if (rest === null) return;
-    const r = mutate(function (s) {
-      return Core.addEntry(s.queue, s.settings, { user: ev.user, text: rest, msgId: msgId, badges: ev.badges }, Date.now());
+    const routed = Core.routeCommand(S.settings, ev.text);
+    if (!routed) return;
+    const laneId = routed.lane.id;
+    const r = mutate(function () {
+      const ln = laneById(laneId);
+      return ln ? Core.addEntry(Q(laneId), ln, { user: ev.user, text: routed.rest, msgId: msgId, badges: ev.badges }, Date.now()) : null;
     });
-    if (!replying || !r) return;
-    if (r.ok) queueReply({ kind: r.action === 'added' ? 'joined' : 'already', user: r.entry.user, text: r.entry.text });
-    else if (r.reason === 'closed' && S.settings.replyClosed) queueReply({ kind: 'closed', user: Core.cleanUser(ev.user) });
+    const ln = laneById(laneId);
+    if (!replying || !r || !ln) return;
+    if (r.ok) queueReply(Object.assign({ kind: r.action === 'added' ? 'joined' : 'already', user: r.entry.user, text: r.entry.text }, laneInfo(ln)));
+    else if (r.reason === 'closed' && S.settings.replyClosed) queueReply(Object.assign({ kind: 'closed', user: Core.cleanUser(ev.user) }, laneInfo(ln)));
+    // anything else (an id that is not a video id, caps, full) is ignored silently
   }
 
   /* ---------- v3: replies (only through Kick sign-in, only when switched on) ----------
@@ -719,7 +799,7 @@
     },
     resolve: function (item) {
       loadAll();
-      const open = Core.openEntries(S.queue);
+      const open = Core.openEntries(Q(item.lane && laneById(item.lane) ? item.lane : defLane().id));
       const key = String(item.user || '').toLowerCase();
       const i = open.findIndex(function (e) { return e.user.toLowerCase() === key; });
       return i < 0 ? null : { pos: i + 1, count: open.length };
@@ -764,6 +844,8 @@
   function validReplyItem(it) {
     if (!it || typeof it !== 'object' || R.KINDS.indexOf(it.kind) === -1) return null;
     const out = { kind: it.kind, user: Core.cleanUser(typeof it.user === 'string' ? it.user : '') };
+    if (typeof it.lane === 'string' && Core.validId(it.lane)) out.lane = it.lane;
+    if (typeof it.laneName === 'string' && it.laneName) out.laneName = Core.cleanText(it.laneName, 24);
     if (typeof it.text === 'string') out.text = Core.cleanText(it.text, 200);
     if (Array.isArray(it.users)) out.users = it.users.slice(0, 20).filter(function (u) { return typeof u === 'string'; }).map(Core.cleanUser);
     return out;
@@ -804,28 +886,35 @@
     if (!Core.rateOk(modRate, word, Date.now(), MOD_RATE_MS)) return;
     const by = Core.cleanUser(ev.user);
     const msgId = ev.id ? ev.platform + ':' + ev.id : null;
-    let draw = false;
+    // "!next" works on the default lane; "!next songs" on the lane named songs (its name, id or command).
+    const arg = Core.commandArg(ev.text);
+    const target = arg ? Core.findLane(S.settings, arg) : defLane();
+    let drawLane = null;
     mutate(function (s) {
       // same message id seen by the other listening page (admin + overlay) -> it already ran there
-      if (msgId && !Core.markSeen(s.queue, msgId)) return;
+      if (msgId && !Core.markSeen(Q(defLane().id), msgId)) return;
       const now = Date.now();
       let line = '!' + word + ' by ' + by + ': ';
+      const ln = target ? laneById(target.id) : null;
+      if (!ln) { line += 'no such lane "' + Core.cleanText(arg, 24) + '"'; Core.addModLog(s.modlog, now, line); return; }
+      const q = Q(ln.id);
+      const tag = multi() ? '[' + ln.name + '] ' : '';
       if (word === 'next') {
-        const first = Core.openEntries(s.queue)[0];
-        if (first) { Core.markDone(s.queue, first.id, now); line += first.user + ' marked done'; } else line += 'queue is empty';
+        const first = Core.openEntries(q)[0];
+        if (first) { Core.markDone(q, first.id, now); line += tag + first.user + ' marked done'; } else line += tag + 'queue is empty';
       } else if (word === 'clear') {
-        const n = Core.openEntries(s.queue).length;
-        if (s.modlog.clearArmedAt && now - s.modlog.clearArmedAt <= CLEAR_ARM_MS) {
-          Core.clearOpen(s.queue); s.modlog.clearArmedAt = 0; line += 'cleared ' + n + ' open entries';
+        const n = Core.openEntries(q).length;
+        if (s.modlog.clearArmedAt && now - s.modlog.clearArmedAt <= CLEAR_ARM_MS && s.modlog.clearArmedLane === ln.id) {
+          Core.clearOpen(q); s.modlog.clearArmedAt = 0; line += tag + 'cleared ' + n + ' open entries';
         } else {
-          s.modlog.clearArmedAt = now; line += 'waiting for a second !clear within ' + (CLEAR_ARM_MS / 1000) + 's (' + n + ' open entries)';
+          s.modlog.clearArmedAt = now; s.modlog.clearArmedLane = ln.id; line += tag + 'waiting for a second !clear within ' + (CLEAR_ARM_MS / 1000) + 's (' + n + ' open entries)';
         }
-      } else if (word === 'open') { s.settings.open = true; line += 'queue opened'; }
-      else if (word === 'close') { s.settings.open = false; line += 'queue closed'; }
-      else if (word === 'draw') { draw = true; line += 'draw started'; }
+      } else if (word === 'open') { patchLane(s, ln.id, { open: true }); line += tag + 'queue opened'; }
+      else if (word === 'close') { patchLane(s, ln.id, { open: false }); line += tag + 'queue closed'; }
+      else if (word === 'draw') { drawLane = ln.id; line += tag + 'draw started'; }
       Core.addModLog(s.modlog, now, line);
     });
-    if (draw) runDraw('!draw by ' + by);
+    if (drawLane) runDraw('!draw by ' + by, drawLane);
   }
 
   // SHA-256 as lowercase hex via WebCrypto. crypto.subtle only exists in secure contexts.
@@ -838,16 +927,17 @@
   }
 
   // Giveaway draw on a host page: pick from the open entries, store a verifiable record, show the banner.
-  function runDraw(by) {
+  function runDraw(by, laneArg) {
     if (drawBusy) return Promise.resolve(null);
     if (!window.crypto || typeof window.crypto.getRandomValues !== 'function') { setNotice('draw', 'bad', 'This browser has no secure random generator (crypto.getRandomValues), so it cannot draw.'); return Promise.resolve(null); }
     drawBusy = true;
     loadAll();
     const st = S.settings;
-    const pool = Core.drawPool(S.queue, st.drawExclude ? Core.previousWinners(S.draws) : []);
+    const dl = laneById(laneArg) || defLane();
+    const pool = Core.drawPool(Q(dl.id), st.drawExclude ? Core.previousWinners(S.draws, dl.id) : []);
     if (!pool.length) {
       drawBusy = false;
-      setNotice('draw', 'warn', Core.openEntries(S.queue).length ? 'Everyone open in the queue has already won (turn off "Exclude previous winners" or clear the history).' : 'Nobody in the queue to draw from.');
+      setNotice('draw', 'warn', Core.openEntries(Q(dl.id)).length ? 'Everyone open in the queue has already won (turn off "Exclude previous winners" or clear the history).' : 'Nobody in the queue to draw from.');
       setTimeout(function () { setNotice('draw', null); }, 6000);
       return Promise.resolve(null);
     }
@@ -858,18 +948,18 @@
       const at = Date.now();
       const rec = {
         id: 'd' + at.toString(36) + seed.slice(0, 6), at: at, seed: seed, listHash: res.listHash, size: users.length, users: users,
-        count: st.drawCount, exclude: st.drawExclude, by: by,
+        count: st.drawCount, exclude: st.drawExclude, by: by, lane: dl.id,
         manual: pool.filter(function (p) { return p.entry.src === 'manual'; }).length,
         winners: res.winners.map(function (w) { return { user: pool[w.index].entry.user, key: w.key, index: w.index, k: w.k, counter: w.counter }; })
       };
       mutate(function (s) {
         Core.addDrawRecord(s.draws, rec);
         // highlight the first winner in the list (like Pick random; nobody is removed or marked done)
-        const first = Core.openEntries(s.queue).find(function (e) { return Core.canonicalUser(e.user) === rec.winners[0].key; });
-        if (first) Core.setPicked(s.queue, first.id);
+        const first = Core.openEntries(Q(dl.id)).find(function (e) { return Core.canonicalUser(e.user) === rec.winners[0].key; });
+        if (first) Core.setPicked(Q(dl.id), first.id);
       });
       setNotice('draw', null);
-      queueReply({ kind: 'winner', users: rec.winners.map(function (w) { return w.user; }) });
+      queueReply(Object.assign({ kind: 'winner', users: rec.winners.map(function (w) { return w.user; }) }, laneInfo(dl)));
       return rec;
     }).catch(function (e) {
       setNotice('draw', 'bad', e && e.message ? e.message : 'The draw failed.');
@@ -879,7 +969,9 @@
 
   // ---------- BroadcastChannel: overlay (host) <-> remote panel in the same browser ----------
   function snapshot() {
-    return { t: 'state', hostId: hostId, role: role, settings: S.settings, queue: { entries: S.queue.entries, picked: S.queue.picked },
+    const ql = {};
+    lanes().forEach(function (l) { const q = Q(l.id); ql[l.id] = { entries: q.entries, picked: q.picked, seen: [] }; });
+    return { t: 'state', hostId: hostId, role: role, settings: S.settings, queues: { v: SCHEMA, lanes: ql },
       draws: { draws: S.draws.draws, banner: S.draws.banner }, modlog: S.modlog,
       status: S.status, notices: S.notices, connected: !!(source && source.target), at: Date.now(),
       relay: S.relay, repliesActive: repliesEffective() };
@@ -895,13 +987,16 @@
       const d = m.data;
       if (!d || typeof d !== 'object') return;
       if (isHost) {
-        if (d.t === 'hello') broadcastState();
+        if (d.t === 'hello') { broadcastState(); announce(); }
         else if (d.t === 'cmd') applyCmd(d.cmd);
+        else if (d.t === 'pstate') gotPeer(d);
         else if (d.t === 'reply') { const it = validReplyItem(d.item); if (it && isLeader && repliesEffective()) outbox.push(it); }
+      } else if (role === 'remote' && d.t === 'pstate') {
+        gotPeer(d);
       } else if (role === 'remote' && d.t === 'state') {
         S.lastHostAt = Date.now();
         S.settings = Core.sanitizeSettings(d.settings);
-        S.queue = Core.sanitizeQueue(d.queue);
+        S.queues = Core.sanitizeQueues(d.queues, S.settings.lanes);
         S.draws = Core.sanitizeDraws(d.draws);
         S.modlog = Core.sanitizeModlog(d.modlog);
         if (d.status && typeof d.status === 'object') S.status = d.status;
@@ -925,9 +1020,12 @@
     mutate(function (s) {
       const m = Object.assign({}, s.settings, { urlSig: sig });
       if (pick.channel != null) { m.channel = pick.channel; m.connected = true; }
-      if (pick.cmd != null) m.command = pick.cmd;
-      if (pick.text != null) m.textMode = pick.text !== '0' && pick.text !== 'false';
-      if (pick.max != null) m.maxEntries = pick.max;
+      // cmd / text / max / title in the URL are about the FIRST lane (the one every install has)
+      const lp = {};
+      if (pick.cmd != null && Core.normalizeCommand(pick.cmd)) lp.command = pick.cmd;
+      if (pick.text != null) lp.textMode = pick.text !== '0' && pick.text !== 'false';
+      if (pick.max != null) lp.maxEntries = pick.max;
+      if (Object.keys(lp).length) { const ur = Core.updateLane(m, m.lanes[0].id, lp); if (ur.ok) m.lanes = ur.lanes; }
       if (pick.room != null) { m.roomId = pick.room; m.connected = true; }
       if (pick.key != null) m.key = pick.key;
       if (pick.keyUrl != null) m.keyUrl = pick.keyUrl; // invalid (not https://) -> '' (off)
@@ -935,7 +1033,7 @@
       s.settings = Core.sanitizeSettings(m);
       if (pick.keyUrl && !s.settings.keyUrl) S.notices.keyurl = { level: 'warn', text: 'The keyUrl in this URL was ignored: it must be a plain https:// address.' };
       if (pick.mod != null && m.modCommands && !s.settings.modCommands) {
-        S.notices.mod = { level: 'warn', text: 'Mod commands stay off: the join command ' + s.settings.command + ' is also a mod command word. Change the join command first.' };
+        S.notices.mod = { level: 'warn', text: 'Mod commands stay off: a lane command is also a mod command word. Change the join command first.' };
       }
     });
   }
@@ -989,6 +1087,7 @@
     const box = $('notice');
     box.textContent = '';
     const all = Object.assign({}, role === 'remote' ? (S.remoteNotices || {}) : {}, S.notices);
+    if (ytLanes().length && !window.__chatqYt) all.ytcsp = { level: 'warn', text: 'A YouTube lane exists, but this page was loaded before it was created, so its security policy blocks the player and the thumbnails. Reload this page (and the OBS overlay).' };
     Object.keys(all).forEach(function (k) {
       const n = all[k]; if (!n || !n.text) return;
       const p = el('p', n.level === 'bad' ? 'bad' : n.level === 'info' ? 'info' : '', n.text);
@@ -1031,55 +1130,91 @@
     main.appendChild(el('div', 'meta'));
     li.appendChild(main);
     const acts = el('div', 'acts');
+    const ok = el('button', 'btn small primary', 'Approve'); ok.type = 'button'; ok.dataset.act = 'approve'; ok.hidden = true;
     const done = el('button', 'btn small', 'Done'); done.type = 'button'; done.dataset.act = 'done';
     const rm = el('button', 'btn small danger', 'Remove'); rm.type = 'button'; rm.dataset.act = 'remove';
-    acts.appendChild(done); acts.appendChild(rm);
+    acts.appendChild(ok); acts.appendChild(done); acts.appendChild(rm);
     li.appendChild(acts);
     return li;
+  }
+  // A YouTube thumbnail: the URL is built from a validated 11-character id only, never from chat text.
+  function thumbNode(vid, cls) {
+    const img = el('img', cls);
+    img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.referrerPolicy = 'no-referrer';
+    img.dataset.vid = vid; img.src = Core.thumbUrl(vid);
+    return img;
+  }
+  function setThumb(li, before, vid, cls) {
+    let img = li.querySelector('img.' + cls);
+    if (!vid) { if (img) { img.remove(); li.classList.remove('hasthumb'); } return; }
+    if (img && img.dataset.vid === vid) return;
+    if (img) img.remove();
+    img = thumbNode(vid, cls);
+    li.insertBefore(img, before); li.classList.add('hasthumb');
   }
   function updateRow(li, e, i, isDone) {
     const now = Date.now();
     li.querySelector('.pos').textContent = isDone ? String.fromCharCode(0x2713) : String(i + 1);
     const name = li.querySelector('.name'); if (name.textContent !== e.user) name.textContent = e.user;
     const userBox = li.querySelector('.user');
-    const picked = !isDone && S.queue.picked === e.id;
+    const picked = !isDone && Q(curLane().id).picked === e.id;
     li.classList.toggle('picked', picked);
-    let tag = userBox.querySelector('.tag');
-    if (picked && !tag) { tag = el('span', 'tag', 'PICKED'); userBox.appendChild(tag); }
+    li.classList.toggle('held', !isDone && !!e.held);
+    let tag = userBox.querySelector('.tag.pk');
+    if (picked && !tag) { tag = el('span', 'tag pk', 'PICKED'); userBox.appendChild(tag); }
     if (!picked && tag) tag.remove();
+    const ps = !isDone && e.vid ? playerStatus(curLane().id) : null;
+    const nowPlaying = !!(ps && ps.id === e.id && (ps.phase === 'playing' || ps.phase === 'paused' || ps.phase === 'loading' || ps.phase === 'cued'));
+    let ntag = userBox.querySelector('.tag.np');
+    if (nowPlaying && !ntag) { ntag = el('span', 'tag np', 'NOW'); userBox.appendChild(ntag); }
+    if (!nowPlaying && ntag) ntag.remove();
+    let htag = userBox.querySelector('.tag.hd');
+    if (!isDone && e.held && !htag) { htag = el('span', 'tag warn hd', 'HELD'); userBox.appendChild(htag); }
+    if ((isDone || !e.held) && htag) htag.remove();
+    setThumb(li, li.querySelector('.main'), window.__chatqYt ? e.vid : '', 'thumb');
     const t = li.querySelector('.text'); t.textContent = e.text; t.hidden = !e.text;
-    li.querySelector('.meta').textContent = isDone ? 'done ' + Core.formatAgo(now - (e.doneAt || now)) + (e.doneAt && now - e.doneAt >= 60000 ? ' ago' : '')
+    li.querySelector('.meta').textContent = isDone ? 'done ' + Core.formatAgo(now - (e.doneAt || now)) + (e.doneAt && now - e.doneAt >= 60000 ? ' ago' : '') + (e.err != null ? ", couldn't be played here" : '')
       : 'joined ' + Core.formatAgo(now - e.joinedAt) + (now - e.joinedAt >= 60000 ? ' ago' : '') +
         (e.src === 'manual' ? ', added by hand' : '') + (e.badges && e.badges.length ? ', badges (unverified): ' + e.badges.join(' ') : '');
+    const ap = li.querySelector('[data-act="approve"]');
+    ap.hidden = isDone || !e.held;
+    ap.setAttribute('aria-label', 'Approve ' + e.user + ' to play');
     const d = li.querySelector('[data-act="done"]');
     d.hidden = isDone;
     d.setAttribute('aria-label', 'Mark ' + e.user + ' done');
     li.querySelector('[data-act="remove"]').setAttribute('aria-label', 'Remove ' + e.user);
   }
 
+  let ovPick = '';            // the admin's "Overlay shows" choice ('' = all lanes)
   function overlayUrl() {
     const base = location.href.split(/[?#]/)[0];
     const q = new URLSearchParams();
     const st = S.settings;
+    const L0 = defLane();
     if (st.channel) q.set('channel', st.channel);
     if (st.roomId) q.set('room', st.roomId);
-    if (st.command !== '!q') q.set('cmd', st.command);
-    if (!st.textMode) q.set('text', '0');
+    if (L0.command !== '!q') q.set('cmd', L0.command);
+    if (!L0.textMode) q.set('text', '0');
     if (st.key) q.set('key', st.key);
     if (st.keyUrl) q.set('keyUrl', st.keyUrl);
     if (st.modCommands) q.set('mod', '1');
     if (st.chatSource === 'relay' && st.relayUrl) { q.set('src', 'relay'); q.set('relay', st.relayUrl); }
+    const pl = laneById(ovPick);
+    if (pl) q.set('lane', pl.id);
+    if (lanes().some(function (l) { return l.type === 'youtube'; })) q.set('yt', '1');
+    if (pl && pl.type === 'youtube') q.set('player', '1');
     q.set('admin', 'false'); q.set('bg', 'transparent');
     q.set('theme', st.theme); q.set('rows', String(st.overlayCount));
-    if (st.title !== 'Queue') q.set('title', st.title);
+    if (!pl && L0.name !== 'Queue' && !multi()) q.set('title', L0.name);
     return base + '?' + q.toString();
   }
   function remoteUrl() {
-    return location.href.split(/[?#]/)[0] + '?view=remote&theme=' + S.settings.theme;
+    return location.href.split(/[?#]/)[0] + '?view=remote&theme=' + S.settings.theme + (lanes().some(function (l) { return l.type === 'youtube'; }) ? '&yt=1' : '');
   }
 
   function fmtTime(t) { const d = new Date(t); return isNaN(d.getTime()) || !t ? '?' : d.toLocaleString(); }
-  function latestDraw() { const d = S.draws.draws; return d.length ? d[d.length - 1] : null; }
+  function latestDraw() { const id = curLane().id; const d = S.draws.draws.filter(function (x) { return x.lane === id; }); return d.length ? d[d.length - 1] : null; }
+  function laneName(id) { const l = laneById(id); return l ? l.name : id; }
   function bannerVisible(now) {
     const b = S.draws.banner;
     const rec = b && S.draws.draws.find(function (d) { return d.id === b.id; });
@@ -1128,7 +1263,7 @@
     box.hidden = !rec;
     box.textContent = '';
     if (rec) {
-      box.appendChild(el('div', 'hint', 'Last draw, ' + fmtTime(rec.at) + (rec.by ? ' (' + rec.by + ')' : '')));
+      box.appendChild(el('div', 'hint', 'Last draw' + (multi() ? ' in ' + laneName(rec.lane) : '') + ', ' + fmtTime(rec.at) + (rec.by ? ' (' + rec.by + ')' : '')));
       box.appendChild(el('div', 'win', (rec.winners.length > 1 ? 'Winners: ' : 'Winner: ') + rec.winners.map(function (w) { return w.user; }).join(', ')));
       const dl = el('dl');
       const row = function (k, v, mono) { dl.appendChild(el('dt', '', k)); dl.appendChild(el('dd', mono ? 'mono' : '', v)); };
@@ -1151,7 +1286,7 @@
     S.draws.draws.slice().reverse().forEach(function (d) {
       const li = el('li');
       li.appendChild(el('span', 'hw', d.winners.map(function (w) { return w.user; }).join(', ')));
-      li.appendChild(el('span', 'hm', fmtTime(d.at) + ', ' + d.size + ' entries, seed ' + d.seed.slice(0, 8) + (d.users ? '' : ', list not stored')));
+      li.appendChild(el('span', 'hm', (multi() ? laneName(d.lane) + ', ' : '') + fmtTime(d.at) + ', ' + d.size + ' entries, seed ' + d.seed.slice(0, 8) + (d.users ? '' : ', list not stored')));
       const b = el('button', 'btn small', 'Verify'); b.type = 'button'; b.dataset.verify = d.id;
       b.setAttribute('aria-label', 'Verify the draw from ' + fmtTime(d.at));
       li.appendChild(b);
@@ -1159,6 +1294,7 @@
     });
     const busy = drawBusy;
     $('drawBtn').disabled = busy;
+    $('drawHeading').textContent = multi() ? 'Giveaway draw: ' + curLane().name : 'Giveaway draw';
     $('drawBtn').textContent = busy ? 'Drawing...' : S.settings.drawCount > 1 ? 'Draw ' + S.settings.drawCount + ' winners' : 'Draw winner';
   }
 
@@ -1177,8 +1313,75 @@
     n.textContent = 'sender = ' + S.diag.shape + ' | badges read: ' + (S.diag.badges.length ? S.diag.badges.join(', ') : '(none)');
   }
 
+  let selLane = '';               // which lane this page's queue panel shows (a view choice, per page)
+  function curLane() { return laneById(selLane) || defLane(); }
+  function ytLanes() { return lanes().filter(function (l) { return l.type === 'youtube'; }); }
+  function setTextIf(n, t) { if (n.textContent !== t) n.textContent = t; }
+
+  function renderTabs() {
+    const box = $('laneTabs');
+    box.hidden = !multi();
+    const map = box._map || (box._map = new Map());
+    const cur = curLane().id;
+    lanes().forEach(function (l, i) {
+      let b = map.get(l.id);
+      if (!b) { b = el('button', 'btn small'); b.type = 'button'; b.dataset.lane = l.id; b.setAttribute('role', 'tab'); map.set(l.id, b); }
+      setTextIf(b, l.name + ' (' + Core.openEntries(Q(l.id)).length + ')' + (l.open ? '' : ' - closed'));
+      b.setAttribute('aria-selected', String(l.id === cur));
+      if (box.children[i] !== b) box.insertBefore(b, box.children[i] || null);
+    });
+    map.forEach(function (b, id) { if (!laneById(id)) { map.delete(id); b.remove(); } });
+  }
+
+  const LANE_FIELDS = {
+    text: [['name', 'Name (shown on the overlay)', 'text'], ['command', 'Chat command', 'text'], ['maxEntries', 'Max people in queue', 'number'],
+      ['textMode', 'Keep what viewers type (off = names only)', 'check'], ['overlay', 'Show in the all-lanes overlay', 'check'], ['open', 'Open (accepting joins)', 'check']],
+    youtube: [['name', 'Name (shown on the overlay)', 'text'], ['command', 'Chat command', 'text'], ['maxEntries', 'Max videos in the queue', 'number'],
+      ['perViewer', 'Videos per viewer at a time', 'number'], ['maxPlayMins', 'Max play time per video, minutes (0 = no limit)', 'number'],
+      ['hold', 'Hold videos for my approval before they play', 'check'], ['playInOverlay', 'Play in the OBS overlay (audio goes through OBS)', 'check'],
+      ['overlay', 'Show in the all-lanes overlay', 'check'], ['open', 'Open (accepting requests)', 'check']]
+  };
+  function buildLaneEditor(l) {
+    const ed = el('div', 'laneed'); ed.dataset.lane = l.id;
+    ed.appendChild(el('h4', '', l.type === 'youtube' ? 'YouTube lane' : 'Text lane'));
+    const grid = el('div', 'grid');
+    LANE_FIELDS[l.type].forEach(function (f) {
+      const box = el('div', f[2] === 'check' ? 'field check' : 'field');
+      const id = 'lane_' + l.id + '_' + f[0];
+      const inp = el('input'); inp.id = id; inp.dataset.f = f[0];
+      if (f[2] === 'check') inp.type = 'checkbox'; else if (f[2] === 'number') { inp.type = 'number'; inp.inputMode = 'numeric'; } else { inp.type = 'text'; inp.maxLength = f[0] === 'command' ? 25 : 24; inp.spellcheck = false; }
+      const lab = el('label', '', f[1]); lab.htmlFor = id;
+      if (f[2] === 'check') { box.appendChild(inp); box.appendChild(lab); } else { box.appendChild(lab); box.appendChild(inp); }
+      grid.appendChild(box);
+    });
+    ed.appendChild(grid);
+    if (l.type === 'youtube') ed.appendChild(el('p', 'safety', 'Viewers send the videos; you are responsible for what plays on your stream. "Hold videos for my approval" lets you check each request first. Viewers type ' + l.command + ' and the 11-character code from the video\'s address.'));
+    const del = el('button', 'btn small danger', 'Delete lane'); del.type = 'button'; del.id = 'laneDel_' + l.id; del.dataset.del = l.id;
+    const err = el('span', 'err'); err.setAttribute('aria-live', 'polite');
+    const tb = el('div', 'toolbar'); tb.style.marginTop = '8px'; tb.appendChild(del); tb.appendChild(err);
+    ed.appendChild(tb);
+    return ed;
+  }
+  function renderLaneEditors() {
+    const box = $('laneEditors');
+    setTextIf($('laneCount'), String(lanes().length));
+    const map = box._map || (box._map = new Map());
+    lanes().forEach(function (l, i) {
+      let ed = map.get(l.id);
+      if (!ed) { ed = buildLaneEditor(l); map.set(l.id, ed); }
+      ed.querySelectorAll('input[data-f]').forEach(function (inp) {
+        const v = l[inp.dataset.f];
+        if (inp.type === 'checkbox') inp.checked = !!v; else if (document.activeElement !== inp) inp.value = String(v);
+      });
+      ed.querySelector('[data-del]').hidden = lanes().length < 2;
+      if (box.children[i] !== ed) box.insertBefore(ed, box.children[i] || null);
+    });
+    map.forEach(function (ed, id) { if (!laneById(id)) { map.delete(id); ed.remove(); } });
+  }
+
   function renderAdmin() {
-    const st = S.settings, q = S.queue;
+    const st = S.settings, lane = curLane(), q = Q(lane.id);
+    const yt = lane.type === 'youtube';
     const open = Core.openEntries(q), done = Core.doneEntries(q).slice().reverse();
     const connected = role === 'remote' ? S.remoteConnected : !!(source && source.target);
     const ci = $('channelInput');
@@ -1186,26 +1389,44 @@
     const typed = Core.normalizeSlug(ci.value);
     $('connectBtn').textContent = connected && (!typed || typed === st.channel) ? 'Disconnect' : 'Connect';
     const ot = $('openToggle');
-    ot.setAttribute('aria-pressed', String(st.open));
-    ot.textContent = st.open ? 'Queue OPEN' : 'Queue CLOSED';
-    ot.title = st.open ? 'Click to close the queue (new joins are ignored)' : 'Click to open the queue';
+    ot.setAttribute('aria-pressed', String(lane.open));
+    ot.textContent = (multi() ? lane.name : 'Queue') + (lane.open ? ' OPEN' : ' CLOSED');
+    ot.title = lane.open ? 'Click to close the queue (new joins are ignored)' : 'Click to open the queue';
+    $('queueHeading').firstChild.textContent = (multi() ? lane.name : 'Queue') + ' ';
     $('openCount').textContent = String(open.length);
     $('doneCount').textContent = String(done.length);
     $('emptyMsg').hidden = open.length > 0;
-    $('cmdHint').textContent = (st.open ? 'Open. ' : 'Closed: new joins are ignored. ') + 'Viewers type ' + st.command +
-      (st.textMode ? ' plus anything (or just ' + st.command + ')' : '') + ' in chat to join. One spot per viewer.';
-    $('cmdShow2').textContent = st.command;
+    $('emptyMsg').textContent = yt ? 'No videos queued yet.' : 'No one in the queue yet.';
+    const heldN = open.filter(function (e) { return e.held; }).length;
+    $('cmdHint').textContent = yt
+      ? (lane.open ? 'Open. ' : 'Closed: new requests are ignored. ') + 'Viewers type ' + lane.command + ' and the 11-character code from the video\'s address (or paste the link). ' +
+        lane.perViewer + ' per viewer, up to ' + lane.maxEntries + ' in the queue.' + (lane.hold ? ' Videos wait for your approval (' + heldN + ' waiting).' : '')
+      : (lane.open ? 'Open. ' : 'Closed: new joins are ignored. ') + 'Viewers type ' + lane.command +
+        (lane.textMode ? ' plus anything (or just ' + lane.command + ')' : '') + ' in chat to join. One spot per viewer.';
+    $('cmdShow2').textContent = lane.command;
+    $('addText').placeholder = yt ? 'Video id or link' : 'Text (optional)';
+    renderTabs();
     renderKeyed($('list'), open, buildRow, function (li, e, i) { updateRow(li, e, i, false); }, false);
     renderKeyed($('doneList'), done, buildRow, function (li, e, i) { updateRow(li, e, i, true); }, false);
     // settings (don't clobber a field the user is typing in)
-    const fields = { setCommand: st.command, setTitle: st.title, setMax: String(st.maxEntries), setRows: String(st.overlayCount), setTheme: st.theme, setRoom: st.roomId, setKey: st.key,
+    const fields = { setRows: String(st.overlayCount), setTheme: st.theme, setRoom: st.roomId, setKey: st.key,
       setKeyUrl: st.keyUrl, setDrawCount: String(st.drawCount), setBannerSecs: String(st.bannerSecs) };
     Object.keys(fields).forEach(function (id) { const n = $(id); if (document.activeElement !== n) n.value = fields[id]; });
-    $('setTextMode').checked = st.textMode;
     $('setMod').checked = st.modCommands;
     $('setDrawExclude').checked = st.drawExclude;
+    // the "Overlay shows" choice
+    const sel = $('ovLaneSel');
+    $('ovLaneBox').hidden = !multi();
+    if (!laneById(ovPick)) ovPick = '';
+    const opts = [['', 'All lanes']].concat(lanes().map(function (l) { return [l.id, l.name]; }));
+    if (sel.options.length !== opts.length || opts.some(function (o, i) { return sel.options[i].value !== o[0] || sel.options[i].textContent !== o[1]; })) {
+      sel.textContent = '';
+      opts.forEach(function (o) { const op = el('option', '', o[1]); op.value = o[0]; sel.appendChild(op); });
+    }
+    sel.value = ovPick;
     $('overlayUrl').value = overlayUrl();
     $('remoteUrl').value = remoteUrl();
+    renderLaneEditors(); renderYtPanels();
     renderDraws(); renderModlog(); renderDiag(); renderRelay();
     renderStatus(); renderNotices();
   }
@@ -1253,39 +1474,85 @@
       : 'ChatQ only listens while this page or the OBS overlay is open. It never posts in chat unless you sign in and turn on Reply in chat.';
   }
 
+  const ovSecs = new Map();     // laneId -> overlay section nodes (kept: the player lives inside, so it is never rebuilt)
+  function overlayLanes() {
+    const want = P.get('lane');
+    if (want) { const l = laneById(want); return l ? [l] : []; }
+    return lanes().filter(function (l) { return l.overlay !== false; });
+  }
+  function buildOvLane(l) {
+    const n = { sec: el('div', 'ov-lane') };
+    n.sec.dataset.lane = l.id;
+    const head = el('div', 'ov-head');
+    n.title = el('span', 'ov-title'); n.state = el('span', 'ov-state', 'OPEN'); n.hint = el('span', 'ov-hint');
+    head.appendChild(n.title); head.appendChild(n.state); head.appendChild(n.hint);
+    n.sec.appendChild(head);
+    n.pl = el('div', 'ov-player'); n.pl.hidden = true;
+    n.stage = el('div', 'ov-stage'); n.click = el('div', 'ov-click'); n.click.hidden = true; n.click.dataset.start = l.id;
+    n.stage.appendChild(n.click);
+    n.now = el('div', 'ov-now');
+    n.pl.appendChild(n.stage); n.pl.appendChild(n.now);
+    n.sec.appendChild(n.pl);
+    n.list = el('ol', 'ov-list'); n.more = el('div', 'ov-more'); n.more.hidden = true;
+    n.sec.appendChild(n.list); n.sec.appendChild(n.more);
+    n.click.addEventListener('click', function () { act({ op: 'yt', lane: l.id, a: 'start' }); });
+    return n;
+  }
   function renderOverlay() {
-    const st = S.settings, q = S.queue;
+    const st = S.settings;
     const rows = Core.sanitizeSettings({ overlayCount: P.get('rows') || st.overlayCount }).overlayCount;
-    const open = Core.openEntries(q);
-    const shown = open.slice(0, rows);
     const ov = $('overlay');
-    ov.style.setProperty('--rows', String(rows));
-    $('ovTitle').textContent = P.get('title') ? Core.cleanText(P.get('title'), 40) : st.title;
-    const s = $('ovState'); s.textContent = st.open ? 'OPEN' : 'CLOSED'; s.classList.toggle('closed', !st.open);
-    $('ovHint').textContent = st.open ? 'type ' + st.command + ' to join' : '';
-    renderKeyed($('ovList'), shown, function (e) {
-      const li = el('li', 'ov-row'); li.dataset.id = e.id;
-      li.appendChild(el('span', 'pos')); li.appendChild(el('span', 'user'));
-      const t = el('span', 'text'); t.dir = 'auto'; li.appendChild(t);
-      return li;
-    }, function (li, e, i) {
-      li.querySelector('.pos').textContent = String(i + 1);
-      li.querySelector('.user').textContent = e.user;
-      li.querySelector('.text').textContent = e.text;
-      li.classList.toggle('picked', q.picked === e.id);
-    }, true);
-    const more = open.length - shown.length;
-    $('ovMore').hidden = more <= 0;
-    $('ovMore').textContent = '+' + more + ' more';
+    const shownLanes = overlayLanes();
+    const box = $('ovLanes');
+    shownLanes.forEach(function (l, i) {
+      let n = ovSecs.get(l.id);
+      if (!n) { n = buildOvLane(l); ovSecs.set(l.id, n); }
+      if (box.children[i] !== n.sec) box.insertBefore(n.sec, box.children[i] || null);
+      const q = Q(l.id);
+      const yt = l.type === 'youtube';
+      const open = Core.openEntries(q);
+      const shown = open.slice(0, rows);
+      const ps = yt ? playerStatus(l.id) : null;
+      const hosting = yt && !!ctrls[l.id];
+      setTextIf(n.title, i === 0 && P.get('title') && shownLanes.length === 1 ? Core.cleanText(P.get('title'), 40) : l.name);
+      setTextIf(n.state, l.open ? 'OPEN' : 'CLOSED'); n.state.classList.toggle('closed', !l.open);
+      setTextIf(n.hint, l.open ? 'type ' + l.command + (yt ? ' + video code' : '') + ' to join' : '');
+      n.pl.hidden = !hosting;
+      if (hosting) {
+        n.click.hidden = !(ps && ps.needsClick);
+        setTextIf(n.click, ps && ps.needsClick ? 'Click to start the player' : '');
+        setTextIf(n.now, ps && ps.id ? 'Now playing: ' + ps.user + ' (' + ps.vid + ') ' + (ps.label || '') : (ps ? ps.label : ''));
+      }
+      renderKeyed(n.list, shown, function (e) {
+        const li = el('li', 'ov-row'); li.dataset.id = e.id;
+        li.appendChild(el('span', 'pos')); li.appendChild(el('span', 'user'));
+        const t = el('span', 'text'); t.dir = 'auto'; li.appendChild(t);
+        return li;
+      }, function (li, e, k) {
+        li.querySelector('.pos').textContent = String(k + 1);
+        li.querySelector('.user').textContent = e.user;
+        li.querySelector('.text').textContent = e.text;
+        li.classList.toggle('picked', q.picked === e.id);
+        li.classList.toggle('now', !!(ps && ps.id === e.id));
+        setThumb(li, li.querySelector('.user'), window.__chatqYt && yt ? e.vid : '', 'othumb');
+      }, true);
+      const more = open.length - shown.length;
+      n.more.hidden = more <= 0;
+      setTextIf(n.more, '+' + more + ' more');
+    });
+    ovSecs.forEach(function (n, id) { if (!shownLanes.some(function (l) { return l.id === id; })) { ovSecs.delete(id); if (ctrls[id]) destroyCtl(id); n.sec.remove(); } });
+    ov.style.setProperty('--rows', String(Math.max(1, rows * Math.max(1, shownLanes.length)) + shownLanes.filter(function (l) { return !!ctrls[l.id]; }).length * 6));
     // Only show problems on stream, compactly; nothing when all is well.
     const bad = Object.keys(S.notices).map(function (k) { return S.notices[k]; }).filter(function (n) { return n && n.level === 'bad'; })[0];
-    $('ovErr').hidden = !bad;
-    $('ovErr').textContent = bad ? 'ChatQ: ' + bad.text : '';
+    const missing = P.get('lane') && !shownLanes.length ? 'No lane "' + Core.cleanText(P.get('lane'), 24) + '" in this browser. Set the lane up in the controls first.' : '';
+    $('ovErr').hidden = !bad && !missing;
+    $('ovErr').textContent = bad ? 'ChatQ: ' + bad.text : missing ? 'ChatQ: ' + missing : '';
     // winner banner (text only; names are set with textContent like everything else)
     const bv = bannerVisible(Date.now());
-    $('ovBanner').hidden = !bv;
+    const bvOk = bv && (!P.get('lane') || bv.rec.lane === P.get('lane'));
+    $('ovBanner').hidden = !bvOk;
     clearTimeout(renderOverlay._hide);
-    if (bv) {
+    if (bvOk) {
       const w = bv.rec.winners;
       $('ovbLabel').textContent = w.length > 1 ? 'WINNERS' : 'WINNER';
       $('ovbNames').textContent = w.slice(0, 5).map(function (x) { return x.user; }).join(', ') + (w.length > 5 ? ' +' + (w.length - 5) : '');
@@ -1293,6 +1560,250 @@
       $('ovbFp').textContent = 'seed ' + bv.rec.seed.slice(0, 8) + dot + 'list ' + bv.rec.listHash.slice(0, 8) + dot + bv.rec.size + ' entries';
       if (bv.hideAt) renderOverlay._hide = setTimeout(render, Math.max(50, bv.hideAt - Date.now() + 20));
     }
+  }
+
+  /* =====================================================================
+   * YOUTUBE PLAYER (keyless). The state machine is ChatQYouTube.createPlayQueue (youtube.js); this is the glue:
+   *  - the YouTube IFrame API script is loaded from https://www.youtube.com/iframe_api, only if the page policy allows it;
+   *  - the player is an <iframe> on https://www.youtube-nocookie.com/embed/<id> that THIS code creates once per lane and
+   *    keeps mounted: list renders, settings saves, chat reconnects and storage events never touch it. It is only
+   *    told to load/pause/play/stop by the state machine, on explicit actions (see youtube.js);
+   *  - one player per browser: an overlay beats an admin page (YTM.chooseLeader); the others act as remotes.
+   * ===================================================================== */
+  const ctrls = {};        // laneId -> play-queue controller (only on the page that hosts that player)
+  const adapters = {};     // laneId -> player adapter
+  const bootAt = Date.now();
+  const YtApi = { state: 'idle', cbs: [], why: '' };
+  function ytApiDone(ok, why) {
+    YtApi.state = ok ? 'ready' : 'failed'; YtApi.why = why || '';
+    const cbs = YtApi.cbs.splice(0);
+    cbs.forEach(function (cb) { try { cb(ok, why); } catch (e) { console.error(e); } });
+  }
+  function ytApiLoad(cb) {
+    if (window.YT && typeof window.YT.Player === 'function') { cb(true); return; }
+    if (YtApi.state === 'failed') { cb(false, YtApi.why); return; }
+    YtApi.cbs.push(cb);
+    if (YtApi.state === 'loading') return;
+    if (!window.__chatqYt) { ytApiDone(false, 'This page\'s security policy does not allow the YouTube player. Reload the page.'); return; }
+    YtApi.state = 'loading';
+    window.onYouTubeIframeAPIReady = function () { ytApiDone(true); };
+    const sc = document.createElement('script');
+    sc.async = true; sc.src = 'https://www.youtube.com/iframe_api';
+    sc.onerror = function () { ytApiDone(false, 'The YouTube player script could not be loaded (offline or blocked).'); };
+    document.head.appendChild(sc);
+    setTimeout(function () { if (YtApi.state === 'loading') ytApiDone(false, 'The YouTube player script did not load in time.'); }, YT_API_TIMEOUT_MS);
+  }
+  // Wraps one lane's player. Creates its <iframe> on first load and never replaces it; later videos go through
+  // loadVideoById / cueVideoById on the same frame.
+  function createYtAdapter(mount, h) {
+    let frame = null, pl = null, ready = false, want = null, vol = 100, dead = false, lastT = 0, initialVid = '';
+    function embedSrc(vid, o) {
+      const q = new URLSearchParams({ enablejsapi: '1', autoplay: o.autoplay ? '1' : '0', playsinline: '1', rel: '0' });
+      if (o.start > 0) q.set('start', String(Math.floor(o.start)));
+      if (/^https?:$/.test(location.protocol)) q.set('origin', location.origin);
+      return 'https://www.youtube-nocookie.com/embed/' + vid + '?' + q.toString();
+    }
+    function apply() {
+      if (!ready || !pl || !want || want.done) return;
+      want.done = true;
+      const arg = { videoId: want.vid, startSeconds: want.o.start || 0 };
+      try { if (want.o.autoplay) pl.loadVideoById(arg); else pl.cueVideoById(arg); } catch (e) { console.error(e); }
+    }
+    function ensureFrame(vid, o) {
+      frame = document.createElement('iframe');
+      frame.className = 'ytframe'; frame.title = 'YouTube video player';
+      frame.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
+      frame.setAttribute('allowfullscreen', '');
+      frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin'); // YouTube refuses embeds that send no referrer
+      initialVid = vid;
+      frame.src = embedSrc(vid, o);
+      mount.insertBefore(frame, mount.firstChild);
+      ytApiLoad(function (ok, why) {
+        if (dead) return;
+        if (!ok) { h.unavailable(why); return; }
+        try {
+          pl = new window.YT.Player(frame, { events: {
+            onReady: function () { ready = true; try { pl.setVolume(vol); } catch (e) { /* ignore */ } if (want && want.vid !== initialVid) { want.done = false; } apply(); },
+            onStateChange: function (e) { h.state(e.data); },
+            onError: function (e) { h.error(e.data); }
+          } });
+        } catch (e) { h.unavailable('The YouTube player could not start.'); }
+      });
+    }
+    return {
+      load: function (vid, o) {
+        want = { vid: vid, o: o, done: false };
+        if (!frame) { ensureFrame(vid, o); want.done = true; return; }
+        apply();
+      },
+      play: function () { if (ready && pl) { try { pl.playVideo(); } catch (e) { /* ignore */ } } },
+      pause: function () { if (ready && pl) { try { pl.pauseVideo(); } catch (e) { /* ignore */ } } },
+      stop: function () { if (ready && pl) { try { pl.stopVideo(); } catch (e) { /* ignore */ } } },
+      time: function () { if (ready && pl) { try { const t = pl.getCurrentTime(); if (Number.isFinite(t)) lastT = t; } catch (e) { /* ignore */ } } return lastT; },
+      setVolume: function (v) { vol = v; if (ready && pl) { try { pl.setVolume(v); } catch (e) { /* ignore */ } } },
+      destroy: function () { dead = true; try { if (pl && pl.destroy) pl.destroy(); } catch (e) { /* ignore */ } if (frame && frame.parentNode) frame.parentNode.removeChild(frame); frame = null; pl = null; ready = false; },
+      get frame() { return frame; }
+    };
+  }
+  function ytLocal() { const v = Store.get('ytlocal'); return v && typeof v === 'object' ? v : {}; }
+  function setYtLocal(id, on) { const v = ytLocal(); if (on) v[id] = true; else delete v[id]; Store.set('ytlocal', v); }
+  function savePlay(laneId, p) {
+    const cur = Core.sanitizePlaystate(Store.read('playstate'));
+    if (p) cur.lanes[laneId] = p; else delete cur.lanes[laneId];
+    Store.set('playstate', { v: SCHEMA, lanes: cur.lanes });
+  }
+  function wantPlayer(l) {
+    if (l.type !== 'youtube') return false;
+    if (role === 'overlay') return overlayLanes().some(function (x) { return x.id === l.id; }) && (P.get('player') === '1' || l.playInOverlay === true);
+    if (role === 'admin') return ytLocal()[l.id] === true;
+    return false;
+  }
+  function peersFor(laneId) {
+    return Object.keys(S.peers).map(function (k) { return S.peers[k]; }).filter(function (p) { return p.lanes && p.lanes[laneId]; })
+      .map(function (p) { return { hostId: p.hostId, role: p.role, lane: laneId, at: p.at }; });
+  }
+  function mountFor(laneId) {
+    if (role === 'overlay') { const n = ovSecs.get(laneId); return n ? n.stage : null; }
+    const box = ytPanels.get(laneId); return box ? box.stage : null;
+  }
+  function createCtl(l) {
+    const mount = mountFor(l.id);
+    if (!mount) return;
+    let ctl = null;
+    const adapter = createYtAdapter(mount, {
+      state: function (c) { if (ctl) ctl.onPlayerState(c); }, error: function (c) { if (ctl) ctl.onPlayerError(c); },
+      unavailable: function (m) { if (ctl) ctl.unavailable(m); }
+    });
+    ctl = YTM.createPlayQueue({
+      player: adapter, lane: function () { return laneById(l.id) || l; }, open: function () { return Core.openEntries(Q(l.id)); }, now: Date.now,
+      markDone: function (id, err) { mutate(function () { Core.markDone(Q(l.id), id, Date.now(), err); }); },
+      remove: function (id) { mutate(function () { Core.removeEntry(Q(l.id), id); }); },
+      markStarted: function (id) { mutate(function () { Core.markStarted(Q(l.id), id); }); },
+      persist: function (p) { savePlay(l.id, p); },
+      onChange: function () { announce(); render(); },
+      autoplay: role === 'overlay' // OBS browser sources may autoplay; a normal tab needs one click
+    });
+    ctrls[l.id] = ctl; adapters[l.id] = adapter;
+    ctl.restore(S.playstate.lanes[l.id]);
+    ctl.setVolume(l.volume);
+    ctl.sync();
+    announce(); render();
+  }
+  function destroyCtl(id) {
+    if (adapters[id]) adapters[id].destroy();
+    delete ctrls[id]; delete adapters[id];
+    announce(); render();
+  }
+  function dropPlay(id) { if (ctrls[id]) destroyCtl(id); savePlay(id, null); setYtLocal(id, false); }
+  function ensurePlayers() {
+    if (!isHost) return;
+    const t = Date.now();
+    lanes().forEach(function (l) {
+      let want = wantPlayer(l);
+      if (want && !ctrls[l.id] && role === 'admin' && t - bootAt < YT_SETTLE_MS) { setTimeout(render, YT_SETTLE_MS - (t - bootAt) + 50); want = false; } // let an overlay player announce itself first
+      if (want) want = YTM.chooseLeader({ hostId: hostId, role: role }, peersFor(l.id), t);
+      if (want && !ctrls[l.id]) createCtl(l);
+      else if (!want && ctrls[l.id]) destroyCtl(l.id);
+    });
+    Object.keys(ctrls).forEach(function (id) { if (!laneById(id)) destroyCtl(id); });
+  }
+  function syncPlayers() { Object.keys(ctrls).forEach(function (id) { ctrls[id].sync(); }); }
+  function announce() {
+    const ids = Object.keys(ctrls);
+    if (!ids.length || !bc) return;
+    const out = {};
+    ids.forEach(function (id) { out[id] = ctrls[id].status(); });
+    try { bc.postMessage({ t: 'pstate', hostId: hostId, role: role, lanes: out }); } catch (e) { /* ignore */ }
+  }
+  const PHASES = ['idle', 'held', 'loading', 'playing', 'paused', 'cued', 'error', 'unavailable'];
+  function gotPeer(d) {
+    if (!d || typeof d.hostId !== 'string' || d.hostId.length > 20 || (d.role !== 'overlay' && d.role !== 'admin') || !d.lanes || typeof d.lanes !== 'object') return;
+    const out = {};
+    Object.keys(d.lanes).slice(0, Core.MAX_LANES).forEach(function (id) {
+      const x = d.lanes[id];
+      if (!Core.validId(id) || !x || typeof x !== 'object' || PHASES.indexOf(x.phase) === -1) return;
+      out[id] = { phase: x.phase, id: typeof x.id === 'string' ? x.id.slice(0, 80) : null, vid: typeof x.vid === 'string' && /^[A-Za-z0-9_-]{11}$/.test(x.vid) ? x.vid : '',
+        user: Core.cleanText(x.user, 40), pos: Number.isFinite(x.pos) ? Math.max(0, Math.floor(x.pos)) : 0, needsClick: x.needsClick === true,
+        label: Core.cleanText(x.label, 80), vol: Number.isFinite(x.vol) ? Math.max(0, Math.min(100, Math.round(x.vol))) : 100, err: Number.isFinite(x.err) ? x.err : null,
+        next: (Array.isArray(x.next) ? x.next : []).slice(0, 3).filter(function (n) { return n && typeof n.vid === 'string' && /^[A-Za-z0-9_-]{11}$/.test(n.vid); })
+          .map(function (n) { return { id: String(n.id || '').slice(0, 80), user: Core.cleanText(n.user, 40), vid: n.vid }; }) };
+    });
+    S.peers[d.hostId] = { hostId: d.hostId, role: d.role, at: Date.now(), lanes: out };
+    if (isHost) ensurePlayers();
+    render();
+  }
+  // The status of a lane's player: this page's own, or the freshest announced by another page in this browser.
+  function playerStatus(laneId) {
+    const c = ctrls[laneId];
+    if (c) return Object.assign(c.status(), { host: role });
+    let best = null;
+    Object.keys(S.peers).forEach(function (k) { const p = S.peers[k]; if (Date.now() - p.at <= YTM.STALE_MS && p.lanes[laneId] && (!best || p.at > best.at)) best = p; });
+    return best ? Object.assign({}, best.lanes[laneId], { host: best.role }) : null;
+  }
+  function mmss(sec) { const m = Math.floor(sec / 60), x = sec % 60; return m + ':' + (x < 10 ? '0' : '') + x; }
+
+  // ---- the "Now playing" panels (admin page and OBS dock). Built once per YouTube lane and only updated afterwards,
+  // so the player frame inside is never recreated by a render.
+  const ytPanels = new Map();
+  function buildYtPanel(l) {
+    const n = { box: el('section', 'panel ytbox') };
+    n.box.dataset.lane = l.id;
+    n.h = el('h2'); n.where = el('p', 'hint');
+    n.stage = el('div', 'ytstage'); n.stage.hidden = true;
+    n.msg = el('div', 'ytmsg'); n.msg.hidden = true; n.msgText = el('span'); n.msgBtn = el('button', 'btn primary', 'Click to start'); n.msgBtn.type = 'button'; n.msgBtn.dataset.yt = 'start';
+    n.msg.appendChild(n.msgText); n.msg.appendChild(n.msgBtn); n.stage.appendChild(n.msg);
+    n.now = el('div', 'ytnow'); n.who = el('div', 'who');
+    n.now.appendChild(n.who);
+    const ctl = el('div', 'ytctl');
+    const mk = function (label, act2, cls) { const b = el('button', 'btn small' + (cls ? ' ' + cls : ''), label); b.type = 'button'; b.dataset.yt = act2; ctl.appendChild(b); return b; };
+    n.pause = mk('Pause', 'pause'); n.skip = mk('Skip', 'skip'); n.remove = mk('Remove', 'remove', 'danger'); n.approve = mk('Approve all', 'approveAll'); n.local = mk('Play in this browser', 'local');
+    const vl = el('label', 'hint', 'Volume '); n.vol = el('input'); n.vol.type = 'range'; n.vol.min = '0'; n.vol.max = '100'; n.vol.step = '5'; n.vol.setAttribute('aria-label', 'Volume'); n.vol.dataset.ytvol = l.id;
+    vl.appendChild(n.vol); ctl.appendChild(vl);
+    n.next = el('p', 'hint');
+    [n.h, n.where, n.stage, n.now, ctl, n.next].forEach(function (x) { n.box.appendChild(x); });
+    return n;
+  }
+  function renderYtPanels() {
+    const host = $('ytPlayers');
+    const yl = ytLanes();
+    yl.forEach(function (l, i) {
+      let n = ytPanels.get(l.id);
+      if (!n) { n = buildYtPanel(l); ytPanels.set(l.id, n); }
+      if (host.children[i] !== n.box) host.insertBefore(n.box, host.children[i] || null);
+      const ps = playerStatus(l.id);
+      const local = !!ctrls[l.id];
+      const external = !local && !!ps;
+      setTextIf(n.h, 'Now playing' + (multi() ? ': ' + l.name : ''));
+      setTextIf(n.where, local ? 'Playing in this ' + (role === 'overlay' ? 'overlay' : 'browser tab') + '.'
+        : external ? 'Playing in the ' + (ps.host === 'overlay' ? 'OBS overlay' : 'other ChatQ page') + ' (audio goes through OBS). These buttons control it.'
+        : role === 'remote' ? 'No player is running. Turn on "Play in the OBS overlay" for this lane (Lanes) and use the overlay URL with player=1 as an OBS browser source.'
+        : 'No player is running. Recommended: use the overlay URL below as an OBS browser source (it plays with sound and auto-advances). Or play here in this browser:');
+      n.stage.hidden = !local;
+      n.local.hidden = role !== 'admin' || (external && !local);
+      setTextIf(n.local, local ? 'Stop playing here' : 'Play in this browser');
+      const live = ps && ps.id;
+      const clickNeeded = !!(ps && ps.needsClick);
+      n.msg.hidden = !(local && ps && (clickNeeded || ps.phase === 'error' || ps.phase === 'unavailable'));
+      setTextIf(n.msgText, ps ? ps.label : '');
+      n.msgBtn.hidden = !clickNeeded;
+      setTextIf(n.msgBtn, ps && ps.label ? ps.label : 'Click to start');
+      n.who.textContent = '';
+      if (ps && ps.vid && window.__chatqYt) { const img = thumbNode(ps.vid, 'thumb'); img.style.float = 'left'; img.style.marginRight = '10px'; n.who.appendChild(img); }
+      n.who.appendChild(el('div', '', ps && ps.id ? ps.user + ' - ' + ps.vid : (ps ? ps.label : 'No player yet')));
+      n.who.appendChild(el('div', 'hint', ps && ps.id ? ps.label + (ps.phase === 'playing' || ps.phase === 'paused' ? ' - ' + mmss(ps.pos) : '') : ''));
+      const paused = !!(ps && (ps.phase === 'paused' || ps.needsClick));
+      setTextIf(n.pause, paused ? 'Resume' : 'Pause'); n.pause.dataset.yt = paused ? 'resume' : 'pause';
+      n.pause.disabled = !live; n.skip.disabled = !live; n.remove.disabled = !live;
+      const held = Core.openEntries(Q(l.id)).filter(function (e) { return e.held; }).length;
+      n.approve.hidden = !held; setTextIf(n.approve, 'Approve all (' + held + ')');
+      if (document.activeElement !== n.vol) n.vol.value = String(ps ? ps.vol : l.volume);
+      setTextIf(n.next, ps && ps.next && ps.next.length ? 'Up next: ' + ps.next.map(function (x) { return x.user + ' (' + x.vid + ')'; }).join(', ') : '');
+    });
+    ytPanels.forEach(function (n, id) { if (!laneById(id) || laneById(id).type !== 'youtube') { if (ctrls[id]) destroyCtl(id); ytPanels.delete(id); n.box.remove(); } });
+  }
+  function ytAction(laneId, a, v) {
+    if (a === 'local') { setYtLocal(laneId, !ctrls[laneId]); if (ctrls[laneId]) destroyCtl(laneId); render(); return; }
+    act(v == null ? { op: 'yt', lane: laneId, a: a } : { op: 'yt', lane: laneId, a: a, v: v });
   }
 
   let renderQueued = false;
@@ -1304,6 +1815,7 @@
       renderQueued = false;
       applyTheme();
       if (role === 'overlay') renderOverlay(); else if (role === 'admin' || role === 'remote') renderAdmin();
+      if (isHost) { ensurePlayers(); syncPlayers(); }
     });
   }
 
@@ -1318,48 +1830,72 @@
       act({ op: 'connect', channel: typed.trim() ? typed : null });
     });
     $('channelInput').addEventListener('input', function () { render(); });
-    $('openToggle').addEventListener('click', function () { act({ op: 'open', value: !S.settings.open }); });
+    $('openToggle').addEventListener('click', function () { act({ op: 'open', lane: curLane().id, value: !curLane().open }); });
+    $('laneTabs').addEventListener('click', function (e) {
+      const b = e.target.closest('button[data-lane]'); if (!b || !laneById(b.dataset.lane)) return;
+      selLane = b.dataset.lane; render();
+    });
     $('pickBtn').addEventListener('click', function () {
-      const id = Core.pickRandomId(S.queue, Math.random);
+      const id = Core.pickRandomId(Q(curLane().id), Math.random);
       if (!id) { setNotice('pick', 'info', 'Nobody to pick yet.'); setTimeout(function () { setNotice('pick', null); }, 3000); return; }
-      act({ op: 'pick', id: id, announce: true });
-      const e = S.queue.entries.find(function (x) { return x.id === id; });
+      act({ op: 'pick', lane: curLane().id, id: id, announce: true });
+      const e = Q(curLane().id).entries.find(function (x) { return x.id === id; });
       if (e) { setNotice('pick', 'info', 'Picked: ' + e.user); setTimeout(function () { setNotice('pick', null); }, 5000); }
       setTimeout(function () { const li = $('list').querySelector('.picked'); if (li && li.scrollIntoView) li.scrollIntoView({ block: 'nearest' }); }, 100);
     });
     $('clearAllBtn').addEventListener('click', function (e) {
-      confirmTwice(e.currentTarget, 'Clear all', 'Tap again to clear ALL', function () { act({ op: 'clearAll' }); });
+      confirmTwice(e.currentTarget, 'Clear all', 'Tap again to clear ALL', function () { act({ op: 'clearAll', lane: curLane().id }); });
     });
     $('clearDoneBtn').addEventListener('click', function (e) {
-      confirmTwice(e.currentTarget, 'Clear done', 'Tap again to clear done', function () { act({ op: 'clearDone' }); });
+      confirmTwice(e.currentTarget, 'Clear done', 'Tap again to clear done', function () { act({ op: 'clearDone', lane: curLane().id }); });
     });
     function rowClick(e) {
       const b = e.target.closest('button[data-act]'); if (!b) return;
       const li = b.closest('li[data-id]'); if (!li) return;
-      act({ op: b.dataset.act, id: li.dataset.id });
+      act({ op: b.dataset.act, lane: curLane().id, id: li.dataset.id });
     }
     $('list').addEventListener('click', rowClick);
     $('doneList').addEventListener('click', rowClick);
     $('addForm').addEventListener('submit', function (e) {
       e.preventDefault();
       const u = $('addUser').value.trim(); if (!u) { $('addUser').focus(); return; }
-      act({ op: 'add', user: u, text: $('addText').value, id: Core.genId() });
+      act({ op: 'add', lane: curLane().id, user: u, text: $('addText').value, id: Core.genId() });
       $('addUser').value = ''; $('addText').value = ''; $('addUser').focus();
     });
-    $('setCommand').addEventListener('change', function (e) {
-      const c = Core.normalizeCommand(e.target.value);
-      if (c && S.settings.modCommands && Core.modCollision(c)) {
-        $('setCommandErr').textContent = c + ' is a mod command word while mod commands are on. Pick another join command or turn mod commands off.';
-        return;
-      }
-      $('setCommandErr').textContent = c ? '' : 'Use ! plus 1 to 24 characters, no spaces (for example !q, !sr, !join).';
-      if (c) act({ op: 'settings', patch: { command: c } });
+    // lanes
+    $('laneAddForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      const type = $('laneAddType').value === 'youtube' ? 'youtube' : 'text';
+      const name = $('laneAddName').value.trim() || (type === 'youtube' ? 'YouTube' : 'Lane');
+      const cmd = $('laneAddCmd').value.trim() || (type === 'youtube' ? '!yt' : '');
+      const err = Core.checkLaneCommand(S.settings, cmd);
+      $('laneAddErr').textContent = err;
+      if (err || lanes().length >= Core.MAX_LANES) { if (!err) $('laneAddErr').textContent = 'At most ' + Core.MAX_LANES + ' lanes.'; return; }
+      const id = Core.newLaneId();
+      act({ op: 'laneAdd', spec: { id: id, name: name, command: cmd, type: type } });
+      $('laneAddName').value = ''; $('laneAddCmd').value = '';
+      if (role !== 'remote' && laneById(id)) selLane = id;
+      render();
     });
-    $('setTitle').addEventListener('change', function (e) { act({ op: 'settings', patch: { title: e.target.value } }); });
-    $('setMax').addEventListener('change', function (e) { act({ op: 'settings', patch: { maxEntries: e.target.value } }); });
-    $('setRows').addEventListener('change', function (e) { act({ op: 'settings', patch: { overlayCount: e.target.value } }); });
-    $('setTheme').addEventListener('change', function (e) { act({ op: 'settings', patch: { theme: e.target.value } }); });
-    $('setTextMode').addEventListener('change', function (e) { act({ op: 'settings', patch: { textMode: e.target.checked } }); });
+    $('laneAddType').addEventListener('change', function () { $('laneAddCmd').placeholder = $('laneAddType').value === 'youtube' ? '!yt' : '!command'; });
+    $('laneEditors').addEventListener('change', function (e) {
+      const inp = e.target.closest('input[data-f]'); const ed = e.target.closest('.laneed'); if (!inp || !ed) return;
+      const patch = {}; patch[inp.dataset.f] = inp.type === 'checkbox' ? inp.checked : inp.value;
+      act({ op: 'laneSet', id: ed.dataset.lane, patch: patch });
+      render();
+    });
+    $('laneEditors').addEventListener('click', function (e) {
+      const b = e.target.closest('button[data-del]'); if (!b) return;
+      confirmTwice(b, 'Delete lane', 'Tap again to delete this lane and its list', function () { act({ op: 'laneDel', id: b.dataset.del }); render(); });
+    });
+    $('ovLaneSel').addEventListener('change', function (e) { ovPick = e.target.value; render(); });
+    $('ytPlayers').addEventListener('click', function (e) {
+      const b = e.target.closest('button[data-yt]'); const box = e.target.closest('.ytbox'); if (!b || !box) return;
+      ytAction(box.dataset.lane, b.dataset.yt);
+    });
+    $('ytPlayers').addEventListener('change', function (e) {
+      const v = e.target.closest('input[data-ytvol]'); if (v) ytAction(v.dataset.ytvol, 'volume', Number(v.value));
+    });
     $('setRoom').addEventListener('change', function (e) {
       const v = e.target.value.trim(); const ok = !v || Core.normalizeRoomId(v);
       $('setRoomErr').textContent = ok ? '' : 'Digits only. This is the chatroom ID, not the channel ID.';
@@ -1379,9 +1915,9 @@
     });
     $('setMod').addEventListener('change', function (e) {
       const on = e.target.checked;
-      if (on && Core.modCollision(S.settings.command)) {
+      if (on && lanes().some(function (l) { return Core.modCollision(l.command); })) {
         e.target.checked = false;
-        $('setModErr').textContent = 'Your join command ' + S.settings.command + ' is also a mod command word. Change the join command first.';
+        $('setModErr').textContent = 'A lane command is also a mod command word. Change that lane command first.';
         return;
       }
       $('setModErr').textContent = '';
@@ -1390,7 +1926,7 @@
     $('setDrawCount').addEventListener('change', function (e) { act({ op: 'settings', patch: { drawCount: e.target.value } }); });
     $('setBannerSecs').addEventListener('change', function (e) { act({ op: 'settings', patch: { bannerSecs: e.target.value } }); });
     $('setDrawExclude').addEventListener('change', function (e) { act({ op: 'settings', patch: { drawExclude: e.target.checked } }); });
-    $('drawBtn').addEventListener('click', function () { act({ op: 'draw' }); render(); });
+    $('drawBtn').addEventListener('click', function () { act({ op: 'draw', lane: curLane().id }); render(); });
     $('bannerBtn').addEventListener('click', function (e) { act({ op: 'banner', value: e.currentTarget.dataset.show === '1' }); });
     $('clearDrawsBtn').addEventListener('click', function (e) {
       confirmTwice(e.currentTarget, 'Clear history', 'Tap again to clear history', function () { act({ op: 'clearDraws' }); });
@@ -1402,7 +1938,7 @@
     });
     $('vBtn').addEventListener('click', function () { runVerify(); });
     ['vSeed', 'vList', 'vCount'].forEach(function (id) { $(id).addEventListener('input', function () { $('vOut')._expect = null; }); });
-    $('csvEntriesBtn').addEventListener('click', function () { downloadCsv('chatq-entries', Core.entriesCsv(S.queue)); });
+    $('csvEntriesBtn').addEventListener('click', function () { downloadCsv('chatq-entries', Core.entriesCsv(Q(curLane().id))); });
     $('csvDrawsBtn').addEventListener('click', function () { downloadCsv('chatq-draws', Core.drawsCsv(S.draws)); });
     document.querySelectorAll('[data-copy]').forEach(function (b) {
       b.addEventListener('click', function () {
@@ -1564,10 +2100,10 @@
       { id: 'm_kick:2', user: 'kim', text: 'old', joinedAt: 500, status: 'done', doneAt: 900 }
     ];
     const clone = function (x) { return JSON.parse(JSON.stringify(x)); };
-    t('migrate: v1 settings blob -> v2, every v1 value kept, new fields get defaults', function () {
+    t('migrate: v1 settings blob -> v3, every v1 value kept, new fields get defaults', function () {
       const m = Core.migrate({ settings: clone(V1_SETTINGS) }); const s = m.settings;
       return eq([s.v, s.channel, s.command, s.open, s.maxEntries, s.textMode, s.overlayCount, s.theme, s.title, s.key, s.roomId, s.connected, s.urlSig, s.keyUrl, s.modCommands, s.drawCount, s.drawExclude, s.bannerSecs, m.report.versions.settings, m.report.needsWrite],
-        [2, 'testchan', '!sr', false, 120, false, 6, 'light', 'Songs', 'ABCDEFGH12345678', '4242', true, '{"channel":"testchan"}', '', false, 1, true, 60, 1, true]);
+        [3, 'testchan', '!sr', false, 120, false, 6, 'light', 'Songs', 'ABCDEFGH12345678', '4242', true, '{"channel":"testchan"}', '', false, 1, true, 60, 1, true]);
     });
     t('migrate: v1 bare-array entries + picked string + seen array -> v2, all entries kept', function () {
       const m = Core.migrate({ settings: clone(V1_SETTINGS), entries: clone(V1_ENTRIES), picked: 'm_kick:1', seen: ['kick:1', 'kick:2'] });
@@ -1585,17 +2121,17 @@
       return eq([m.queue.entries.length, m.settings.command, m.queue.picked, m.queue.seen, v.settings, v.entries, v.picked, v.seen, v.draws, v.modlog, m.report.needsWrite], [0, '!q', null, [], -1, -1, -1, -1, -1, -1, true]);
     });
     t('migrate: empty storage -> defaults, nothing to write back', function () {
-      const m = Core.migrate({}); return eq([m.queue.entries.length, m.settings.v, m.report.needsWrite, m.draws.draws.length], [0, 2, false, 0]);
+      const m = Core.migrate({}); return eq([m.queue.entries.length, m.settings.v, m.report.needsWrite, m.draws.draws.length], [0, 3, false, 0]);
     });
-    t('migrate: v2 data round-trips unchanged (idempotent, no rewrite)', function () {
+    t('migrate: v3 data round-trips unchanged (idempotent, no rewrite)', function () {
       const a = Core.migrate({ settings: clone(V1_SETTINGS), entries: clone(V1_ENTRIES), picked: 'm_kick:1', seen: ['kick:1'] });
-      const saved = clone({ settings: a.settings, entries: { v: 2, entries: a.queue.entries }, picked: { v: 2, id: a.queue.picked }, seen: { v: 2, ids: a.queue.seen }, draws: { v: 2, draws: [], banner: null }, modlog: { v: 2, lines: [], clearArmedAt: 0 } });
+      const saved = clone({ settings: a.settings, queues: { v: 3, lanes: { main: { entries: a.queue.entries, picked: a.queue.picked, seen: a.queue.seen } } }, draws: { v: 3, draws: [], banner: null }, modlog: { v: 3, lines: [], clearArmedAt: 0 } });
       const b = Core.migrate(saved);
       return eq([b.report.needsWrite, b.report.upgraded, JSON.stringify(b.queue) === JSON.stringify(a.queue), JSON.stringify(b.settings) === JSON.stringify(a.settings)], [false, [], true, true]);
     });
     t('migrate: entries wrapper without v is read as v1; newer version read best-effort, not rewritten', function () {
       const a = Core.migrate({ entries: { entries: clone(V1_ENTRIES) } });
-      const b = Core.migrate({ entries: { v: 3, entries: clone(V1_ENTRIES) } });
+      const b = Core.migrate({ entries: { v: 4, entries: clone(V1_ENTRIES) } });
       return eq([a.report.versions.entries, a.queue.entries.length, a.report.needsWrite, b.report.newer, b.queue.entries.length, b.report.needsWrite], [1, 3, true, ['entries'], 3, false]);
     });
     t('migrate: a v1 join command "!draw" is kept (mod commands just stay off)', function () {
@@ -1690,7 +2226,7 @@
     t('csv: draw history export', function () {
       const d = Core.sanitizeDraws({ draws: [{ id: 'd1', at: Date.UTC(2026, 0, 2), seed: SEED, listHash: LIST_HASH, size: 5, users: LIST, count: 1, exclude: true, by: '!draw by @mod', winners: [{ user: '-Dave', key: '-dave', index: 3 }] }] });
       const l = Core.drawsCsv(d).split('\r\n')[1];
-      return eq(l, '"2026-01-02T00:00:00.000Z","' + SEED + '","' + LIST_HASH + '","5","1","yes","\'-Dave","3","0","!draw by @mod","yes","alice\nbob\ncarol\ndave\neve"');
+      return eq(l, '"2026-01-02T00:00:00.000Z","' + SEED + '","' + LIST_HASH + '","5","1","yes","\'-Dave","3","0","!draw by @mod","yes","alice\nbob\ncarol\ndave\neve","main"');
     });
 
     /* ===== v2: D. mod commands ===== */
@@ -1755,7 +2291,9 @@
       const metas = document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]');
       const o = window.__chatqKeyOrigins || [];
       const x = window.__chatqConnectExtra || [];
-      const want = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (x.length ? ' ' + x.join(' ') : '') + "; img-src data:; base-uri 'none'; form-action 'none'";
+      const yt = window.__chatqYt === true;
+      const want = "default-src 'none'; script-src 'unsafe-inline'" + (yt ? ' https://www.youtube.com' : '') + "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (x.length ? ' ' + x.join(' ') : '') +
+        (yt ? '; frame-src https://www.youtube-nocookie.com https://www.youtube.com' : '') + '; img-src data:' + (yt ? ' https://i.ytimg.com' : '') + "; base-uri 'none'; form-action 'none'";
       const relayOk = x.slice(o.length).every(function (v) { return /^(https:\/\/|wss:\/\/|(http|ws):\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$)[^/\s;]+$/.test(v) || /^(http|ws):\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(v); });
       return eq([metas.length, metas[0] && metas[0].content, o.every(function (v) { return /^https:\/\/[^/\s;]+$/.test(v); }), relayOk], [1, want, true, true]);
     });
@@ -1767,6 +2305,78 @@
     t('v3: replies are OFF by default and cannot come from old data', function () {
       return eq([Core.sanitizeSettings(null).replies, Core.sanitizeSettings({ replies: 'true' }).replies, Core.migrate({ settings: clone(V1_SETTINGS) }).settings.replies, Core.sanitizeSettings(null).chatSource], [false, false, false, 'pusher']);
     });
+
+    /* ===== v3.1: lanes ===== */
+    const LS = function (lanesList, extra) { return Core.sanitizeSettings(Object.assign({ lanes: lanesList }, extra || {})); };
+    const TL = function (id, cmd, o) { return Object.assign({ id: id, name: id, command: cmd, type: 'text' }, o || {}); };
+    const YL = function (id, cmd, o) { return Object.assign({ id: id, name: id, command: cmd, type: 'youtube' }, o || {}); };
+    t('lanes: a default install has exactly one lane, !q, and the old single-queue fields mirror it', function () { const s = Core.sanitizeSettings(null); return eq([s.lanes.length, s.lanes[0].id, s.lanes[0].command, s.command, s.open], [1, 'main', '!q', '!q', true]); });
+    t('lanes: zero/invalid lane lists become the default lane; duplicates and the 9th lane are dropped', function () {
+      const many = []; for (let i = 0; i < 12; i++) many.push(TL('l' + i, '!c' + i));
+      return eq([LS([]).lanes.length, LS([null, { id: 'BAD', command: '!x' }]).lanes.length, LS([TL('a', '!a'), TL('a', '!b'), TL('b', '!A')]).lanes.length, LS(many).lanes.length], [1, 1, 1, 8]);
+    });
+    t('lanes: command routing, case-insensitive, one lane per message', function () {
+      const s = LS([TL('main', '!q'), TL('songs', '!sr'), YL('vids', '!yt')]); const r = function (x) { const y = Core.routeCommand(s, x); return y ? y.lane.id + ':' + y.rest : null; };
+      return eq([r('!q hi'), r('!SR a b'), r('!yt dQw4w9WgXcQ'), r('!queue'), r('hi !q'), r('!ytx a')], ['main:hi', 'songs:a b', 'vids:dQw4w9WgXcQ', null, null, null]);
+    });
+    t('lanes: per-lane rules (own spot per viewer per lane, own caps, own open switch)', function () {
+      const s = LS([TL('main', '!q'), TL('b', '!b', { maxEntries: 1, open: false })]); const qa = Core.sanitizeQueue(null), qb = Core.sanitizeQueue(null);
+      return eq([Core.addEntry(qa, s.lanes[0], { user: 'a', text: '1' }, 1).action, Core.addEntry(qa, s.lanes[0], { user: 'A', text: '2' }, 2).action, qa.entries.length,
+        Core.addEntry(qb, s.lanes[1], { user: 'a' }, 3).reason, Core.addEntry(qb, Object.assign({}, s.lanes[1], { open: true }), { user: 'a' }, 3).action, Core.addEntry(qb, Object.assign({}, s.lanes[1], { open: true }), { user: 'b' }, 3).reason],
+        ['added', 'updated', 1, 'closed', 'added', 'full']);
+    });
+    t('lanes: edits validate (unique commands, format, mod words) and always keep one lane', function () {
+      const s = Core.sanitizeSettings(null); const a = Core.addLane(s, { name: 'v', command: 'yt', type: 'youtube' });
+      return eq([Core.addLane(s, { command: '!q' }).ok, Core.addLane(s, { command: 'a b' }).ok, a.ok, a.lane.command, Core.removeLane(s, 'main').ok, Core.removeLane(Object.assign({}, s, { lanes: a.lanes }), 'main').ok],
+        [false, false, true, '!yt', false, true]);
+    });
+    t('lanes: migration v2 -> v3 puts the single queue into the first lane', function () {
+      const m = Core.migrate({ settings: { v: 2, command: '!sr', title: 'Songs' }, entries: { v: 2, entries: clone(V1_ENTRIES) }, picked: { v: 2, id: 'm_kick:1' }, seen: { v: 2, ids: ['kick:1'] } });
+      return eq([m.settings.lanes[0].command, m.settings.lanes[0].name, m.queues.main.entries.length, m.queues.main.picked, m.report.needsWrite, m.playstate.lanes], ['!sr', 'Songs', 3, 'm_kick:1', true, {}]);
+    });
+    t('lanes: replies name the lane only when one is given', function () {
+      const R2 = window.ChatQReplies; const M = R2.MARKER;
+      return eq([R2.render(R2.DEFAULT_TEMPLATES.joined, { user: 'a', pos: 1, count: 1 }), R2.render(R2.DEFAULT_TEMPLATES.joined, { user: 'a', pos: 1, count: 1, lane: 'Songs' })], ["@a you're #1 in the queue" + M, "@a you're #1 in the queue (Songs)" + M]);
+    });
+
+    /* ===== v3.1: YouTube ids (keyless, syntax only) ===== */
+    const VID = 'dQw4w9WgXcQ';
+    t('youtube: the bare 11-character id', function () { return eq([Core.parseVideoId(VID), Core.parseVideoId(' ' + VID + ' nice'), Core.parseVideoId('-_-_-_-_-_-')], [VID, VID, '-_-_-_-_-_-']); });
+    t('youtube: every link shape gives the id', function () {
+      const urls = ['https://www.youtube.com/watch?v=' + VID, 'https://youtube.com/watch?v=' + VID + '&t=4s', 'https://www.youtube.com/watch?feature=x&v=' + VID, 'https://youtu.be/' + VID, 'https://youtu.be/' + VID + '?si=a',
+        'youtu.be/' + VID, 'www.youtube.com/watch?v=' + VID, 'https://www.youtube.com/shorts/' + VID, 'https://www.youtube.com/embed/' + VID, 'https://www.youtube-nocookie.com/embed/' + VID, 'https://m.youtube.com/watch?v=' + VID,
+        'https://music.youtube.com/watch?v=' + VID + '&list=x', 'https://www.youtube.com/live/' + VID];
+      return eq(urls.map(Core.parseVideoId), urls.map(function () { return VID; }));
+    });
+    t('youtube: junk, look-alike hosts, wrong lengths and trailing punctuation are rejected', function () {
+      const bad = ['', 'hello', 'dQw4w9WgXc', VID + 'Q', VID + '.', VID + ',', VID + '!', 'https://evil.example/watch?v=' + VID, 'https://youtube.com.evil.example/watch?v=' + VID, 'https://youtu.be.evil.example/' + VID,
+        'https://youtube.com@evil.example/watch?v=' + VID, 'https://www.youtube.com/watch?v=' + VID + '.', 'https://youtu.be/' + VID + '.', 'https://www.youtube.com/playlist?list=' + VID, 'javascript:alert(1)', 'ftp://youtu.be/' + VID];
+      return eq(bad.map(Core.parseVideoId), bad.map(function () { return null; }));
+    });
+    t('youtube: thumbnails come only from a valid id, on i.ytimg.com', function () { return eq([Core.thumbUrl(VID), Core.thumbUrl('x'), Core.thumbUrl('../../a')], ['https://i.ytimg.com/vi/' + VID + '/hqdefault.jpg', '', '']); });
+    t('youtube: lane joins: invalid ignored, cap, replace in place, hold', function () {
+      const lane = Core.sanitizeLane(YL('v', '!yt', { hold: true })); const q = Core.sanitizeQueue(null);
+      const a = Core.addEntry(q, lane, { user: 'a', text: 'junk' }, 1), b = Core.addEntry(q, lane, { user: 'a', text: VID }, 2), c = Core.addEntry(q, lane, { user: 'a', text: 'aaaaaaaaaaa' }, 3);
+      return eq([a.reason, b.action, b.entry.held, c.action, q.entries[0].vid], ['invalid', 'added', true, 'updated', 'aaaaaaaaaaa']);
+    });
+
+    /* ===== v3.1: play queue state machine (fake player; no YouTube) ===== */
+    t('youtube: play queue auto-advances, skips, error-skips, holds, and a quiet queue never touches the player', function () {
+      const lane = Core.sanitizeLane(YL('v', '!yt')); const q = Core.sanitizeQueue(null); const calls = []; let clk = 1000;
+      const ctl = window.ChatQYouTube.createPlayQueue({ player: { load: function (v) { calls.push('load:' + v); }, play: function () { calls.push('play'); }, pause: function () { calls.push('pause'); }, stop: function () { calls.push('stop'); }, time: function () { return 0; }, setVolume: function () {} },
+        lane: function () { return lane; }, open: function () { return Core.openEntries(q); }, now: function () { return clk; }, markDone: function (id, err) { Core.markDone(q, id, clk, err); }, remove: function (id) { Core.removeEntry(q, id); }, markStarted: function (id) { Core.markStarted(q, id); }, persist: function () {}, autoplay: true });
+      ['aaaaaaaaaaa', 'bbbbbbbbbbb', 'ccccccccccc'].forEach(function (v, i) { Core.addEntry(q, lane, { user: 'u' + i, text: v }, 1); });
+      ctl.sync(); ctl.onPlayerState(1);
+      for (let i = 0; i < 50; i++) { Core.addEntry(q, lane, { user: 'x' + i, text: 'ddddddddddd' }, 2); ctl.sync(); }
+      const quiet = calls.length === 1;
+      ctl.onPlayerState(0); ctl.onPlayerState(1); ctl.skip(); ctl.onPlayerState(1); ctl.onPlayerError(101); clk += 3000; ctl.tick();
+      return eq([quiet, calls.slice(0, 4), Core.doneEntries(q).map(function (e) { return e.vid; }).slice(0, 3), Core.doneEntries(q)[2].err], [true, ['load:aaaaaaaaaaa', 'load:bbbbbbbbbbb', 'load:ccccccccccc', 'load:ddddddddddd'], ['aaaaaaaaaaa', 'bbbbbbbbbbb', 'ccccccccccc'], 101]);
+    });
+    t('youtube: one player per browser: an overlay beats an admin page', function () {
+      const Y2 = window.ChatQYouTube; const n = 1e5;
+      return eq([Y2.chooseLeader({ hostId: 'a', role: 'admin' }, [{ hostId: 'z', role: 'overlay', at: n }], n), Y2.chooseLeader({ hostId: 'z', role: 'overlay' }, [{ hostId: 'a', role: 'admin', at: n }], n), Y2.chooseLeader({ hostId: 'a', role: 'admin' }, [], n)], [false, true, true]);
+    });
+    t('youtube: remote commands are validated', function () { const c = window.ChatQYouTube.cleanRemoteCommand; return eq([c({ a: 'skip', lane: 'v' }).a, c({ a: 'x', lane: 'v' }), c({ a: 'skip', lane: '../' }), c({ a: 'volume', lane: 'v', v: 999 }).v], ['skip', null, null, 100]); });
 
     await Promise.all(pending);
     const pass = results.filter(function (r) { return r.ok; }).length;
@@ -1828,8 +2438,35 @@
       if (P.has('code') || P.has('error')) finishSignIn(); else syncConnection();
       refreshRelayInfo();
       setInterval(broadcastState, 10000);
+      // once a second: the players' clocks (max play time, saved position, "can't be played" timeout), announcements, and the
+      // "now playing" lines. None of this touches a playing video.
+      setInterval(function () {
+        Object.keys(ctrls).forEach(function (id) { ctrls[id].tick(); });
+        announce(); pruneSecs(); ensurePlayers();
+        if (Object.keys(ctrls).length || Object.keys(S.peers).length) render();
+      }, 1000);
+      const flushAll = function () { Object.keys(ctrls).forEach(function (id) { ctrls[id].flush(); }); };
+      document.addEventListener('visibilitychange', function () { if (document.hidden) flushAll(); });
+      window.addEventListener('pagehide', flushAll);
+      if (bc) { try { bc.postMessage({ t: 'hello' }); } catch (e) { /* ignore */ } }
+    } else {
+      setInterval(function () { pruneSecs(); if (Object.keys(S.peers).length) render(); }, 2000);
     }
+    if (P.has('test')) exposeTestHooks();
     render();
+  }
+  function pruneSecs() { const t = Date.now(); Object.keys(S.peers).forEach(function (k) { if (t - S.peers[k].at > 30000) delete S.peers[k]; }); }
+  // ?test=1 only (used by the headless checks): feed a chat message as if it came from the chat source, and look at the player.
+  function exposeTestHooks() {
+    let n = 0;
+    window.__chatqTest = {
+      feed: function (user, text, badges) { onChat({ type: 'message', platform: 'kick', via: 'test', user: user, text: text, id: 't' + (++n), ts: Date.now(), badges: badges || [] }); },
+      reconnect: function () { syncConnection(true); },
+      frames: function () { return Object.keys(adapters).map(function (id) { return adapters[id].frame; }); },
+      ctl: function (id) { return ctrls[id] || null; },
+      lanes: function () { return JSON.parse(JSON.stringify(lanes())); },
+      queue: function (id) { return JSON.parse(JSON.stringify(Q(id))); }
+    };
   }
 
   // v3: ?relay= and ?src= from the URL. The OBS overlay takes them as given (it cannot sign in by itself and a

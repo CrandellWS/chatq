@@ -66,16 +66,19 @@ export async function launchChrome() {
     const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
     const console = [];
     const exceptions = [];
+    const logErrors = []; // browser-side errors (blocked requests, CSP violations, failed loads) as "text url"
     const onEvent = (m) => {
       if (m.sessionId !== sessionId) return;
+      if (m.method === 'Log.entryAdded' && m.params.entry.level === 'error') logErrors.push(`${m.params.entry.text} ${m.params.entry.url || ''}`.trim());
       if (m.method === 'Runtime.consoleAPICalled') console.push(m.params.args.map((a) => a.value ?? a.description ?? '').join(' '));
       if (m.method === 'Runtime.exceptionThrown') exceptions.push(m.params.exceptionDetails?.exception?.description || m.params.exceptionDetails?.text);
     };
     listeners.add(onEvent);
     await send('Runtime.enable', {}, sessionId);
     await send('Page.enable', {}, sessionId);
+    await send('Log.enable', {}, sessionId);
     const page = {
-      targetId, sessionId, console, exceptions,
+      targetId, sessionId, console, exceptions, logErrors,
       async goto(url) {
         const loaded = new Promise((resolve) => {
           const fn = (m) => { if (m.sessionId === sessionId && m.method === 'Page.loadEventFired') { listeners.delete(fn); resolve(); } };
