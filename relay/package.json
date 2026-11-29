@@ -1,0 +1,23 @@
+{
+  "name": "chatq-kick-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Optional 'Sign in with Kick' relay for ChatQ: a stateless Cloudflare Worker + Durable Object that forwards Kick chat webhooks to the streamer's own browser and relays replies.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 ../app/test/ test/",
+    "test:unit": "node --test --test-concurrency=1 ../app/test/ test/unit/",
+    "test:integration": "node --test --test-concurrency=1 test/integration/",
+    "mock": "node ../mock-kick/mock-kick.js --port 8802",
+    "dev": "node ../tools/dev.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261127.0-beta",
+    "wrangler": "4.169.0"
+  }
+}

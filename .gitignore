@@ -1,0 +1,18 @@
+# dependencies and tool state
+node_modules/
+.wrangler/
+.mf/
+# local config and secrets: never commit
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+wrangler.local.toml
+*.local.toml
+*.pem
+*.key
+secrets/
+# test and editor leftovers
+test-output/
+*.log
+.DS_Store
