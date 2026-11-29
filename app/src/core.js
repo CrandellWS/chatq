@@ -9,7 +9,10 @@
   const MAX_ENTRIES_CAP = 500;      // hard cap on open entries
   const DONE_KEEP = 200;            // done entries kept for the "Done" section
   const SEEN_KEEP = 300;            // chat message ids remembered for de-duplication
-  const SCHEMA = 2;                 // storage schema version (v1 stored bare values with no version)
+  const SCHEMA = 3;                 // storage schema version (v1 bare values; v2 one queue; v3 lanes)
+  const MAX_LANES = 8;              // lanes per install
+  const DEFAULT_LANE_ID = 'main';   // id of the lane every install starts with (and that old data migrates into)
+  const VID_RE = /^[A-Za-z0-9_-]{11}$/; // a YouTube video id, syntax only
   const MODLOG_KEEP = 20;           // mod command log lines kept
   const BADGES_MAX = 8;             // badges kept per chat event / entry
   const DRAW_MAX_WINNERS = 20;      // winners per draw
@@ -23,7 +26,9 @@
       // new in v2
       keyUrl: '', modCommands: false, drawCount: 1, drawExclude: true, bannerSecs: 60,
       // new in v3: optional "Sign in with Kick" relay and replies (replies are always OFF by default)
-      chatSource: 'pusher', relayUrl: '', replies: false, replyTpl: null, replyClosed: false
+      chatSource: 'pusher', relayUrl: '', replies: false, replyTpl: null, replyClosed: false,
+      // new in v3.1: lanes. command/open/maxEntries/textMode/title above are read-only mirrors of the FIRST lane.
+      lanes: null
     };
     // Mod command words are fixed (the "!" prefix is the same as the join command's, which always starts with "!").
     const MOD_WORDS = ['next', 'clear', 'open', 'close', 'draw'];
@@ -107,6 +112,147 @@
     // A join command spelled like a mod command ("!draw") would be ambiguous, so the two cannot be combined.
     function modCollision(command) { return MOD_WORDS.indexOf(String(command || '').slice(1).toLowerCase()) !== -1; }
 
+
+    /* ---------- lanes (schema v3) ----------
+     * A lane is one queue with its own chat command. Every install has at least one (the first is the "default
+     * lane": it is what old data migrates into, what mod commands and !pos use when no lane is named).
+     * lane = { id, name, command, type: 'text'|'youtube', open, maxEntries, textMode, overlay,
+     *          perViewer, hold, maxPlayMins, playInOverlay }   (the last three only matter for 'youtube') */
+    function validId(id) { return typeof id === 'string' && /^[a-z0-9_-]{1,24}$/.test(id) && id !== '__proto__' && id !== 'constructor' && id !== 'prototype'; }
+    function defaultLane(over) {
+      return Object.assign({ id: DEFAULT_LANE_ID, name: 'Queue', command: '!q', type: 'text', open: true, maxEntries: MAX_ENTRIES_CAP,
+        textMode: true, overlay: true, perViewer: 1, hold: false, maxPlayMins: 0, playInOverlay: false }, over || {});
+    }
+    function typeDefaults(type) {
+      return type === 'youtube' ? { name: 'YouTube', command: '!yt', type: 'youtube', maxEntries: 50, textMode: false } : { name: 'Queue', command: '!q', type: 'text' };
+    }
+    function sanitizeLane(raw) {
+      if (!isObj(raw) || !validId(raw.id)) return null;
+      const type = raw.type === 'youtube' ? 'youtube' : 'text';
+      const d = defaultLane(typeDefaults(type));
+      const command = normalizeCommand(raw.command);
+      if (!command) return null;
+      return {
+        id: raw.id, name: cleanText(raw.name, 24) || d.name, command: command, type: type,
+        open: typeof raw.open === 'boolean' ? raw.open : true,
+        maxEntries: clampInt(raw.maxEntries, 1, MAX_ENTRIES_CAP, d.maxEntries),
+        textMode: type === 'youtube' ? false : (typeof raw.textMode === 'boolean' ? raw.textMode : true),
+        overlay: typeof raw.overlay === 'boolean' ? raw.overlay : true,
+        perViewer: type === 'youtube' ? clampInt(raw.perViewer, 1, 10, 1) : 1,
+        hold: type === 'youtube' && raw.hold === true,
+        maxPlayMins: type === 'youtube' ? clampInt(raw.maxPlayMins, 0, 600, 0) : 0,
+        playInOverlay: type === 'youtube' && raw.playInOverlay === true
+      };
+    }
+    // Always returns 1..MAX_LANES lanes with unique ids and unique commands (a later duplicate is dropped).
+    function sanitizeLanes(rawList, legacy) {
+      const out = [];
+      const ids = new Set(), cmds = new Set();
+      (Array.isArray(rawList) ? rawList : []).forEach(function (r) {
+        const l = sanitizeLane(r);
+        if (!l || out.length >= MAX_LANES || ids.has(l.id) || cmds.has(l.command.toLowerCase())) return;
+        ids.add(l.id); cmds.add(l.command.toLowerCase()); out.push(l);
+      });
+      if (!out.length) {
+        const g = isObj(legacy) ? legacy : {};
+        out.push(sanitizeLane(defaultLane({
+          command: normalizeCommand(g.command) || '!q', open: typeof g.open === 'boolean' ? g.open : true,
+          maxEntries: clampInt(g.maxEntries, 1, MAX_ENTRIES_CAP, MAX_ENTRIES_CAP), textMode: typeof g.textMode === 'boolean' ? g.textMode : true,
+          name: typeof g.title === 'string' ? cleanText(g.title, 24) || 'Queue' : 'Queue'
+        })));
+      }
+      return out;
+    }
+    function findLane(settings, idOrArg) {
+      const lanes = settings && Array.isArray(settings.lanes) ? settings.lanes : [];
+      const a = String(idOrArg == null ? '' : idOrArg).trim().toLowerCase();
+      if (!a) return null;
+      const bare = a[0] === '!' ? a : '!' + a;
+      return lanes.find(function (l) { return l.id === a; }) || lanes.find(function (l) { return l.command.toLowerCase() === bare; }) ||
+        lanes.find(function (l) { return l.name.toLowerCase() === a; }) || null;
+    }
+    function defaultLaneOf(settings) { return settings.lanes[0]; }
+    // Which lane does a chat message belong to? { lane, rest } or null. Commands are unique, so at most one matches.
+    function routeCommand(settings, message) {
+      const lanes = settings && Array.isArray(settings.lanes) ? settings.lanes : [];
+      for (let i = 0; i < lanes.length; i++) {
+        const rest = matchCommand(message, lanes[i].command);
+        if (rest !== null) return { lane: lanes[i], rest: rest };
+      }
+      return null;
+    }
+    // The text after the first word of a command line ("!next songs" -> "songs").
+    function commandArg(message) { return String(message == null ? '' : message).trim().replace(/^\S+\s*/, ''); }
+    function laneId() { return 'l' + Math.random().toString(36).slice(2, 8); }
+    function checkLaneCommand(settings, command, exceptId) {
+      const c = normalizeCommand(command);
+      if (!c) return 'Use ! plus 1 to 24 characters, no spaces (for example !q, !sr, !yt).';
+      if (settings.modCommands && modCollision(c)) return c + ' is a mod command word while mod commands are on.';
+      const clash = settings.lanes.find(function (l) { return l.id !== exceptId && l.command.toLowerCase() === c.toLowerCase(); });
+      if (clash) return c + ' is already the command of the lane "' + clash.name + '".';
+      return '';
+    }
+    // Lane edits return { ok, lanes, lane?, error? } and never touch their input.
+    function addLane(settings, spec) {
+      if (settings.lanes.length >= MAX_LANES) return { ok: false, error: 'At most ' + MAX_LANES + ' lanes.' };
+      const type = spec && spec.type === 'youtube' ? 'youtube' : 'text';
+      const err = checkLaneCommand(settings, spec && spec.command);
+      if (err) return { ok: false, error: err };
+      const lane = sanitizeLane(Object.assign(defaultLane(typeDefaults(type)), { id: laneId(), type: type }, spec, { id: laneId(), command: normalizeCommand(spec.command) }));
+      if (!lane) return { ok: false, error: 'Could not add that lane.' };
+      return { ok: true, lane: lane, lanes: settings.lanes.concat([lane]) };
+    }
+    function updateLane(settings, id, patch) {
+      const i = settings.lanes.findIndex(function (l) { return l.id === id; });
+      if (i === -1) return { ok: false, error: 'No such lane.' };
+      const p = isObj(patch) ? patch : {};
+      if (Object.prototype.hasOwnProperty.call(p, 'command')) {
+        const err = checkLaneCommand(settings, p.command, id);
+        if (err) return { ok: false, error: err };
+      }
+      const merged = Object.assign({}, settings.lanes[i], p, { id: id, type: settings.lanes[i].type });
+      if (Object.prototype.hasOwnProperty.call(p, 'command')) merged.command = normalizeCommand(p.command);
+      const lane = sanitizeLane(merged);
+      if (!lane) return { ok: false, error: 'Could not change that lane.' };
+      const lanes = settings.lanes.slice(); lanes[i] = lane;
+      return { ok: true, lane: lane, lanes: lanes };
+    }
+    function removeLane(settings, id) {
+      if (settings.lanes.length <= 1) return { ok: false, error: 'ChatQ always keeps at least one lane.' };
+      if (!settings.lanes.some(function (l) { return l.id === id; })) return { ok: false, error: 'No such lane.' };
+      return { ok: true, lanes: settings.lanes.filter(function (l) { return l.id !== id; }) };
+    }
+
+    /* ---------- YouTube ids (keyless: syntax only, no network) ----------
+     * Accepts the 11-character id, or a YouTube link (watch?v=, youtu.be/, shorts/, embed/, live/, v/, with extra
+     * parameters). Only the first word of the text is looked at. Anything else is null (ignored silently).
+     * Hosts are an exact list (no look-alikes, no user:pass@, no port). The id itself must be exactly 11 of
+     * [A-Za-z0-9_-]: trailing punctuation or extra characters make it invalid. */
+    const YT_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtube-nocookie.com', 'www.youtube-nocookie.com', 'youtu.be'];
+    function parseVideoId(input) {
+      const t = String(input == null ? '' : input).trim();
+      if (!t || t.length > 600) return null;
+      const tok = t.split(/\s+/)[0];
+      if (VID_RE.test(tok)) return tok;
+      let s = tok;
+      if (/^(www\.|m\.|music\.)?(youtube\.com|youtu\.be|youtube-nocookie\.com)[/?]/i.test(s)) s = 'https://' + s;
+      if (!/^https?:\/\//i.test(s)) return null;
+      let u;
+      try { u = new URL(s); } catch (e) { return null; }
+      if (u.username || u.password || u.port) return null;
+      const host = u.hostname.toLowerCase();
+      if (YT_HOSTS.indexOf(host) === -1) return null;
+      const parts = u.pathname.split('/');
+      let cand = null;
+      if (host === 'youtu.be') cand = parts[1];
+      else if (parts[1] === 'watch') {
+        const q = u.search.replace(/^\?/, '').split('&');
+        for (let i = 0; i < q.length; i++) if (q[i].indexOf('v=') === 0) { cand = q[i].slice(2); break; }
+      } else if (['shorts', 'embed', 'live', 'v'].indexOf(parts[1]) !== -1) cand = parts[2];
+      return typeof cand === 'string' && VID_RE.test(cand) ? cand : null;
+    }
+    function thumbUrl(vid) { return VID_RE.test(vid) ? 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg' : ''; }
+
     function sanitizeSettings(raw) {
       const r = raw && typeof raw === 'object' ? raw : {};
       const s = Object.assign({}, DEFAULT_SETTINGS);
@@ -124,7 +270,10 @@
       if (typeof r.urlSig === 'string') s.urlSig = r.urlSig.slice(0, 500);
       if (typeof r.keyUrl === 'string') s.keyUrl = normalizeKeyUrl(r.keyUrl) || '';
       if (typeof r.modCommands === 'boolean') s.modCommands = r.modCommands;
-      if (s.modCommands && modCollision(s.command)) s.modCommands = false; // collision: the join command wins
+      s.lanes = sanitizeLanes(r.lanes, r);
+      const L0 = s.lanes[0];
+      s.command = L0.command; s.open = L0.open; s.maxEntries = L0.maxEntries; s.textMode = L0.textMode; s.title = L0.name; // mirrors
+      if (s.modCommands && s.lanes.some(function (l) { return modCollision(l.command); })) s.modCommands = false; // collision: the join command wins
       s.drawCount = clampInt(r.drawCount, 1, DRAW_MAX_WINNERS, DEFAULT_SETTINGS.drawCount);
       if (typeof r.drawExclude === 'boolean') s.drawExclude = r.drawExclude;
       s.bannerSecs = clampInt(r.bannerSecs, 0, 3600, DEFAULT_SETTINGS.bannerSecs);
@@ -159,12 +308,16 @@
       const status = e.status === 'done' ? 'done' : 'open';
       // v1 entries have no "src": chat entries had ids "m_<msgid>", manual ones generated ids (best guess).
       const src = e.src === 'manual' || e.src === 'chat' ? e.src : (id.indexOf('m_') === 0 ? 'chat' : 'manual');
-      return {
+      const out = {
         id: id, user: cleanUser(e.user), text: cleanText(e.text, MAX_TEXT),
         joinedAt: Number.isFinite(e.joinedAt) ? e.joinedAt : 0, status: status,
         doneAt: status === 'done' && Number.isFinite(e.doneAt) ? e.doneAt : null,
-        src: src, badges: sanitizeBadges(e.badges)
+        src: src, badges: sanitizeBadges(e.badges),
+        // new in v3: YouTube lane entries
+        vid: typeof e.vid === 'string' && VID_RE.test(e.vid) ? e.vid : '', held: e.held === true, started: e.started === true
       };
+      if (Number.isFinite(e.err)) out.err = e.err;
+      return out;
     }
 
     // Validates whatever came out of storage (it may be old, partial, or corrupted by hand edits).
@@ -213,6 +366,7 @@
     function addEntry(q, settings, input, now) {
       if (input.msgId && !markSeen(q, input.msgId)) return { ok: false, reason: 'duplicate' };
       if (!settings.open && !input.manual) return { ok: false, reason: 'closed' };
+      if (settings.type === 'youtube') return addVideo(q, settings, input, now);
       const user = cleanUser(input.user);
       const key = user.toLowerCase();
       const text = settings.textMode ? cleanText(input.text, MAX_TEXT) : '';
@@ -233,12 +387,44 @@
       return { ok: true, action: 'added', entry: entry };
     }
 
+
+    // YouTube lane join: input.text is what followed the command (an id or a link). Invalid text -> {ok:false, reason:'invalid'}
+    // and the caller stays silent. A viewer at the per-viewer cap is refused, except that with a cap of 1 a video that has not
+    // started yet is replaced in place (same rule as text lanes). The video that is playing is never replaced.
+    function addVideo(q, lane, input, now) {
+      const vid = parseVideoId(input.text);
+      if (!vid) return { ok: false, reason: 'invalid' };
+      const user = cleanUser(input.user);
+      const key = user.toLowerCase();
+      const cap = clampInt(lane.perViewer, 1, 10, 1);
+      const mine = q.entries.filter(function (e) { return e.status === 'open' && e.user.toLowerCase() === key; });
+      const held = !!lane.hold && !input.manual;
+      const same = mine.find(function (e) { return e.vid === vid; });
+      if (same) return { ok: true, action: 'unchanged', entry: same };
+      if (mine.length >= cap) {
+        const repl = cap === 1 ? mine.find(function (e) { return !e.started; }) : null;
+        if (!repl) return { ok: false, reason: 'viewer_cap' };
+        repl.vid = vid; repl.text = vid; repl.held = held;
+        return { ok: true, action: 'updated', entry: repl };
+      }
+      if (openEntries(q).length >= Math.min(lane.maxEntries, MAX_ENTRIES_CAP)) return { ok: false, reason: 'full' };
+      let id = input.id || (input.msgId ? 'm_' + input.msgId : genId());
+      if (q.entries.some(function (e) { return e.id === id; })) id = genId();
+      const entry = { id: id.slice(0, 80), user: user, text: vid, joinedAt: now, status: 'open', doneAt: null,
+        src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: vid, held: held, started: false };
+      q.entries.push(entry);
+      return { ok: true, action: 'added', entry: entry };
+    }
+    function markStarted(q, id) { const e = find(q, id); if (!e || e.status !== 'open') return false; e.started = true; return true; }
+    function setHeld(q, id, held) { const e = find(q, id); if (!e || e.status !== 'open') return false; e.held = !!held; return true; }
+
     function find(q, id) { return q.entries.find(function (e) { return e.id === id; }) || null; }
 
-    function markDone(q, id, now) {
+    function markDone(q, id, now, err) {
       const e = find(q, id);
       if (!e || e.status !== 'open') return false;
       e.status = 'done'; e.doneAt = now;
+      if (Number.isFinite(err)) e.err = err;
       if (q.picked === id) q.picked = null;
       trimDone(q);
       return true;
@@ -278,56 +464,86 @@
       return Math.round(Math.min(30000, base * (0.8 + 0.4 * r)));
     }
 
-    /* ---------- storage schema v2 + migration from v1 ----------
+    /* ---------- storage schema v3 + migration from v1 and v2 ----------
      * v1 stored: settings {v:1,...}; entries = bare array; picked = id string or null; seen = array of ids.
-     * v2 stores:  settings {v:2,...}; entries {v:2, entries:[...]}; picked {v:2, id}; seen {v:2, ids:[...]};
-     *             draws {v:2, draws:[...], banner}; modlog {v:2, lines:[...], clearArmedAt}.
+     * v2 stored: settings {v:2,...}; entries {v:2, entries:[...]}; picked {v:2, id}; seen {v:2, ids:[...]};
+     *            draws {v:2, draws:[...], banner}; modlog {v:2, lines:[...], clearArmedAt}.
+     * v3 stores: settings {v:3, lanes:[...], ...}; queues {v:3, lanes:{<laneId>:{entries, picked, seen}}};
+     *            draws (records carry "lane"); modlog; playstate {v:3, lanes:{<laneId>:{id, t, paused, at}}}.
      * migrate() takes the parsed values (undefined/null = missing; the string "\u0000unreadable" = stored text
-     * that is not JSON) and returns clean v2 state plus a report. Items that cannot be read are dropped one by
-     * one; everything readable is kept. */
+     * that is not JSON) and returns clean v3 state plus a report. The v1/v2 single queue becomes the first lane's
+     * queue. Items that cannot be read are dropped one by one; everything readable is kept. */
     const UNREADABLE = '\u0000unreadable';
     function isObj(x) { return !!x && typeof x === 'object' && !Array.isArray(x); }
     function verOf(x) { return x == null ? 0 : x === UNREADABLE ? -1 : isObj(x) && Number.isInteger(x.v) ? x.v : 1; }
+
+    function sanitizeQueues(raw, lanes) {
+      const src = isObj(raw) && isObj(raw.lanes) ? raw.lanes : {};
+      const out = {};
+      lanes.forEach(function (l) { out[l.id] = sanitizeQueue(Object.prototype.hasOwnProperty.call(src, l.id) ? src[l.id] : null); });
+      return out;
+    }
+    function sanitizePlaystate(raw) {
+      const out = { lanes: {} };
+      if (!isObj(raw) || !isObj(raw.lanes)) return out;
+      Object.keys(raw.lanes).slice(0, MAX_LANES * 2).forEach(function (id) {
+        const p = raw.lanes[id];
+        if (!validId(id) || !isObj(p) || typeof p.id !== 'string' || !p.id) return;
+        out.lanes[id] = { id: p.id.slice(0, 80), t: Number.isFinite(p.t) && p.t >= 0 ? Math.min(p.t, 86400) : 0, paused: p.paused === true,
+          vol: Number.isFinite(p.vol) ? Math.max(0, Math.min(100, Math.round(p.vol))) : null, at: Number.isFinite(p.at) ? p.at : 0 };
+      });
+      return out;
+    }
 
     function migrate(raw) {
       const r = raw || {};
       const versions = {};
       let dropped = 0;
-      // settings: v1 objects are upgraded field by field (new fields get their defaults)
       versions.settings = verOf(r.settings);
       if (versions.settings > 0 && !isObj(r.settings)) versions.settings = -1;
       const settings = sanitizeSettings(isObj(r.settings) ? r.settings : null);
-      // entries
-      let list = [];
-      const re = r.entries;
-      if (Array.isArray(re)) { list = re; versions.entries = 1; }
-      else if (isObj(re) && Array.isArray(re.entries)) { list = re.entries; versions.entries = verOf(re); }
-      else versions.entries = re == null ? 0 : -1;
-      const kept = [];
-      list.forEach(function (e, i) { const x = sanitizeEntry(e, i); if (x) kept.push(x); else dropped++; });
-      // picked / seen
-      let picked = null;
-      const rp = r.picked;
-      if (typeof rp === 'string' && rp !== UNREADABLE) { picked = rp; versions.picked = 1; }
-      else if (isObj(rp)) { picked = typeof rp.id === 'string' ? rp.id : null; versions.picked = verOf(rp); }
-      else versions.picked = rp == null ? 0 : -1;
-      let seen = [];
-      const rs = r.seen;
-      if (Array.isArray(rs)) { seen = rs; versions.seen = 1; }
-      else if (isObj(rs) && Array.isArray(rs.ids)) { seen = rs.ids; versions.seen = verOf(rs); }
-      else versions.seen = rs == null ? 0 : -1;
-      const queue = sanitizeQueue({ entries: kept, picked: picked, seen: seen });
-      // draws / modlog (new in v2: anything else is unreadable)
+      const queuesPresent = isObj(r.queues) && isObj(r.queues.lanes);
+      let queues;
+      if (queuesPresent) {
+        versions.queues = verOf(r.queues);
+        queues = sanitizeQueues(r.queues, settings.lanes);
+        versions.entries = versions.picked = versions.seen = 0; // stale v2 copies are ignored once v3 data exists
+      } else {
+        versions.queues = r.queues == null ? 0 : -1;
+        let list = [];
+        const re = r.entries;
+        if (Array.isArray(re)) { list = re; versions.entries = 1; }
+        else if (isObj(re) && Array.isArray(re.entries)) { list = re.entries; versions.entries = verOf(re); }
+        else versions.entries = re == null ? 0 : -1;
+        const kept = [];
+        list.forEach(function (e, i) { const x = sanitizeEntry(e, i); if (x) kept.push(x); else dropped++; });
+        let picked = null;
+        const rp = r.picked;
+        if (typeof rp === 'string' && rp !== UNREADABLE) { picked = rp; versions.picked = 1; }
+        else if (isObj(rp)) { picked = typeof rp.id === 'string' ? rp.id : null; versions.picked = verOf(rp); }
+        else versions.picked = rp == null ? 0 : -1;
+        let seen = [];
+        const rs = r.seen;
+        if (Array.isArray(rs)) { seen = rs; versions.seen = 1; }
+        else if (isObj(rs) && Array.isArray(rs.ids)) { seen = rs.ids; versions.seen = verOf(rs); }
+        else versions.seen = rs == null ? 0 : -1;
+        queues = sanitizeQueues(null, settings.lanes);
+        queues[settings.lanes[0].id] = sanitizeQueue({ entries: kept, picked: picked, seen: seen });
+      }
+      const queue = queues[settings.lanes[0].id];
       versions.draws = r.draws == null ? 0 : isObj(r.draws) ? verOf(r.draws) : -1;
       versions.modlog = r.modlog == null ? 0 : isObj(r.modlog) ? verOf(r.modlog) : -1;
+      versions.playstate = r.playstate == null ? 0 : isObj(r.playstate) ? verOf(r.playstate) : -1;
       const draws = sanitizeDraws(r.draws);
       const modlog = sanitizeModlog(r.modlog);
+      const playstate = sanitizePlaystate(r.playstate);
       const keys = Object.keys(versions);
-      const old = keys.filter(function (k) { return versions[k] === 1 || versions[k] === -1; });
+      const old = keys.filter(function (k) { return versions[k] === 1 || versions[k] === -1 || (versions[k] > 0 && versions[k] < SCHEMA); });
       const newer = keys.filter(function (k) { return versions[k] > SCHEMA; });
+      let kept = 0; Object.keys(queues).forEach(function (k) { kept += queues[k].entries.length; });
       return {
-        settings: settings, queue: queue, draws: draws, modlog: modlog,
-        report: { versions: versions, dropped: dropped, kept: queue.entries.length, upgraded: old, newer: newer, needsWrite: old.length > 0 || dropped > 0 }
+        settings: settings, queues: queues, queue: queue, draws: draws, modlog: modlog, playstate: playstate,
+        report: { versions: versions, dropped: dropped, kept: kept, upgraded: old, newer: newer, needsWrite: old.length > 0 || dropped > 0 }
       };
     }
 
@@ -387,9 +603,9 @@
       });
       return out;
     }
-    function previousWinners(draws) {
+    function previousWinners(draws, lane) {
       const out = [];
-      draws.draws.forEach(function (d) { d.winners.forEach(function (w) { if (out.indexOf(w.key) === -1) out.push(w.key); }); });
+      draws.draws.forEach(function (d) { if (lane && d.lane !== lane) return; d.winners.forEach(function (w) { if (out.indexOf(w.key) === -1) out.push(w.key); }); });
       return out;
     }
     function seedHex(getRandomValues) {
@@ -409,7 +625,8 @@
         at: Number.isFinite(d.at) ? d.at : 0, seed: d.seed, listHash: d.listHash,
         size: clampInt(d.size, 0, 1e6, users ? users.length : 0), users: users,
         count: clampInt(d.count, 1, DRAW_MAX_WINNERS, winners.length), exclude: d.exclude === true,
-        winners: winners, manual: clampInt(d.manual, 0, 1e6, 0), by: cleanText(d.by, 60)
+        winners: winners, manual: clampInt(d.manual, 0, 1e6, 0), by: cleanText(d.by, 60),
+        lane: validId(d.lane) ? d.lane : DEFAULT_LANE_ID
       };
     }
     // Bounded history: last DRAW_KEEP records; only the newest DRAW_USERS_KEEP keep their full name list.
@@ -451,11 +668,11 @@
       return toCsv(rows);
     }
     function drawsCsv(draws) {
-      const rows = [['time', 'seed', 'list_hash', 'list_size', 'winners_asked', 'exclude_previous_winners', 'winners', 'winner_indexes', 'manual_entries', 'by', 'list_stored', 'list']];
+      const rows = [['time', 'seed', 'list_hash', 'list_size', 'winners_asked', 'exclude_previous_winners', 'winners', 'winner_indexes', 'manual_entries', 'by', 'list_stored', 'list', 'lane']];
       draws.draws.forEach(function (d) {
         rows.push([iso(d.at), d.seed, d.listHash, String(d.size), String(d.count), d.exclude ? 'yes' : 'no',
           d.winners.map(function (w) { return w.user; }).join('; '), d.winners.map(function (w) { return String(w.index); }).join(' '),
-          String(d.manual), d.by, d.users ? 'yes' : 'no', d.users ? d.users.join('\n') : '']); // list: one name per line, as hashed
+          String(d.manual), d.by, d.users ? 'yes' : 'no', d.users ? d.users.join('\n') : '', d.lane]); // list: one name per line, as hashed
       });
       return toCsv(rows);
     }
@@ -552,9 +769,13 @@
       drawMessage: drawMessage, drawWinners: drawWinners, drawPool: drawPool, previousWinners: previousWinners, seedHex: seedHex,
       sanitizeDraws: sanitizeDraws, addDrawRecord: addDrawRecord, csvCell: csvCell, toCsv: toCsv, entriesCsv: entriesCsv, drawsCsv: drawsCsv,
       badgeTypes: badgeTypes, isModSender: isModSender, extractBadges: extractBadges, parseModCommand: parseModCommand, rateOk: rateOk,
-      sanitizeModlog: sanitizeModlog, addModLog: addModLog, describeShape: describeShape
+      sanitizeModlog: sanitizeModlog, addModLog: addModLog, describeShape: describeShape,
+      // v3 lanes + YouTube
+      DEFAULT_LANE_ID: DEFAULT_LANE_ID, MAX_LANES: MAX_LANES, validId: validId, defaultLane: defaultLane, sanitizeLane: sanitizeLane, sanitizeLanes: sanitizeLanes,
+      findLane: findLane, routeCommand: routeCommand, commandArg: commandArg, checkLaneCommand: checkLaneCommand, addLane: addLane, updateLane: updateLane, removeLane: removeLane,
+      parseVideoId: parseVideoId, thumbUrl: thumbUrl, sanitizeQueues: sanitizeQueues, sanitizePlaystate: sanitizePlaystate, markStarted: markStarted, setHeld: setHeld, addVideo: addVideo
     };
   })();
-  Core.CONST = Object.freeze({ MAX_TEXT: MAX_TEXT, MAX_ENTRIES_CAP: MAX_ENTRIES_CAP, SCHEMA: SCHEMA, DRAW_MAX_WINNERS: DRAW_MAX_WINNERS, DRAW_USERS_KEEP: DRAW_USERS_KEEP });
+  Core.CONST = Object.freeze({ MAX_TEXT: MAX_TEXT, MAX_ENTRIES_CAP: MAX_ENTRIES_CAP, MAX_LANES: MAX_LANES, DEFAULT_LANE_ID: DEFAULT_LANE_ID, SCHEMA: SCHEMA, DRAW_MAX_WINNERS: DRAW_MAX_WINNERS, DRAW_USERS_KEEP: DRAW_USERS_KEEP });
   root.ChatQueueCore = Core;
 })(typeof window !== 'undefined' ? window : globalThis);

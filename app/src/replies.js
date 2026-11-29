@@ -21,7 +21,7 @@
   const MAX_CHARS = 500;
   const MAX_TEMPLATE = 300;
   const MARKER = '⁠';
-  const PLACEHOLDERS = ['user', 'pos', 'count', 'text'];
+  const PLACEHOLDERS = ['user', 'pos', 'count', 'text', 'lane'];
   const DEFAULT_TEMPLATES = Object.freeze({
     joined: "@{user} you're #{pos} in the queue",
     already: "@{user} you're already #{pos} in the queue",
@@ -84,7 +84,8 @@
   /** Fills {user} {pos} {count} {text}; unknown {words} are left as typed. */
   function fill(tpl, vars) {
     const v = vars || {};
-    return String(tpl).replace(/\{(user|pos|count|text)\}/g, function (m, k) {
+    return String(tpl).replace(/\{(user|pos|count|text|lane)\}/g, function (m, k) {
+      if (k === 'lane') return neutralizeText(v.lane, 24);
       if (k === 'user') {
         // Several winners: "a, @b, @c" (each name neutralised on its own).
         if (Array.isArray(v.users)) return v.users.slice(0, 20).map(neutralizeUser).filter(Boolean).join(', @');
@@ -102,16 +103,22 @@
     if (!t) return null;
     return t + MARKER;
   }
+  // vars.lane is set ONLY when the streamer has more than one lane: then the lane is named, either where the template
+  // says {lane} or, if it does not, as a " (Name)" suffix. With one lane nothing about lanes ever shows.
   function render(tpl, vars) {
     const t = sanitizeTemplate(tpl || '');
     if (!t) return null;
-    return finalize(fill(t, vars));
+    const lane = vars && vars.lane ? neutralizeText(vars.lane, 24) : '';
+    let out = fill(t, vars);
+    if (lane && t.indexOf('{lane}') === -1) out = oneLine(out) + ' (' + lane + ')';
+    return finalize(out);
   }
   /** Several position replies in one message: "@a #1, @b #4 (5 in the queue)". Returns {text, used}. */
-  function renderCombined(parts, count) {
+  function renderCombined(parts, count, lane) {
     const used = [];
     let body = '';
-    const tail = ' (' + Math.max(0, Math.floor(Number(count) || 0)) + ' in the queue)';
+    const ln = lane ? neutralizeText(lane, 24) : '';
+    const tail = ' (' + Math.max(0, Math.floor(Number(count) || 0)) + ' in the queue' + (ln ? ', ' + ln : '') + ')';
     for (let i = 0; i < parts.length; i++) {
       const u = neutralizeUser(parts[i].user);
       if (!u) { used.push(parts[i]); continue; } // nothing to say for this one: consume it
@@ -198,7 +205,7 @@
       tokens = Math.min(burst, tokens + (t - last) / intervalMs);
       last = t;
     }
-    function key(item) { return String(item.user || '').toLowerCase(); }
+    function key(item) { return String(item.user || '').toLowerCase() + '|' + String(item.lane || ''); }
     function push(item) {
       if (stopped || !item || KINDS.indexOf(item.kind) === -1) return false;
       if (POSITION_KINDS.indexOf(item.kind) !== -1) {
@@ -220,15 +227,16 @@
         const first = q[0];
         if (POSITION_KINDS.indexOf(first.kind) === -1) {
           q.shift();
-          const vars = { user: first.user, text: first.text, count: first.count, pos: first.pos };
+          const vars = { user: first.user, text: first.text, count: first.count, pos: first.pos, lane: first.laneName };
           if (Array.isArray(first.users)) vars.users = first.users;
           const text = render(tpls[first.kind], vars);
           if (text) return { text: text, items: [first] };
           stats.skipped++; continue;
         }
         // Position replies: resolve now; combine every queued position reply that is still valid.
+        // (one lane at a time: replies for different lanes are never merged into one message)
         const group = [];
-        for (let i = 0; i < q.length; i++) if (POSITION_KINDS.indexOf(q[i].kind) !== -1) group.push(q[i]);
+        for (let i = 0; i < q.length; i++) if (POSITION_KINDS.indexOf(q[i].kind) !== -1 && String(q[i].lane || '') === String(first.lane || '')) group.push(q[i]);
         const live = [];
         group.forEach(function (it) {
           const r = o.resolve ? o.resolve(it) : null;
@@ -239,11 +247,11 @@
         if (live.length === 1) {
           const one = live[0];
           q.splice(q.indexOf(one.item), 1);
-          const text = render(tpls[one.item.kind], { user: one.user, pos: one.pos, count: one.count, text: one.item.text });
+          const text = render(tpls[one.item.kind], { user: one.user, pos: one.pos, count: one.count, text: one.item.text, lane: one.item.laneName });
           if (text) return { text: text, items: [one.item] };
           stats.skipped++; continue;
         }
-        const comb = renderCombined(live, live[0].count);
+        const comb = renderCombined(live, live[0].count, live[0].item.laneName);
         comb.used.forEach(function (p) { q.splice(q.indexOf(p.item), 1); });
         if (comb.text) { stats.coalesced += comb.used.length - 1; return { text: comb.text, items: comb.used.map(function (p) { return p.item; }) }; }
       }
