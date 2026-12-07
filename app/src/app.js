@@ -738,6 +738,8 @@
     if (!force && sig === lastTargetSig && cur) return;
     lastTargetSig = sig;
     setNotice('conn', null); setNotice('nomsgs', null); setNotice('key', null);
+    // First run: the published file ships with no Kick chat key. Say so up front, in one line, instead of failing quietly.
+    if (!useRelay && !effectiveKey() && !st.keyUrl) setNotice('key', 'bad', 'Setup needed: ChatQ has no Kick chat key yet, so it cannot read chat. Paste it in Settings, Kick chat key (one-time).', true);
     source.connect(next);
     refreshRelayInfo();
   }
@@ -1110,10 +1112,11 @@
       });
       if (pick.room != null) { m.roomId = pick.room; m.connected = true; }
       if (pick.key != null) m.key = pick.key;
-      if (pick.keyUrl != null) m.keyUrl = pick.keyUrl; // invalid (not https://) -> '' (off)
+      // keyUrl: on the admin page it is NOT applied here; applyUrlKeyUrl() asks first. (Overlay / Now Playing URLs are made by the admin page.)
+      if (pick.keyUrl != null && role !== 'admin') m.keyUrl = pick.keyUrl; // invalid (not https://) -> '' (off)
       if (pick.mod != null) m.modCommands = pick.mod === '1' || pick.mod === 'true';
       s.settings = Core.sanitizeSettings(m);
-      if (pick.keyUrl && !s.settings.keyUrl) S.notices.keyurl = { level: 'warn', text: 'The keyUrl in this URL was ignored: it must be a plain https:// address.' };
+      if (pick.keyUrl && role !== 'admin' && !s.settings.keyUrl) S.notices.keyurl = { level: 'warn', text: 'The keyUrl in this URL was ignored: it must be a plain https:// address.' };
       if (pick.mod != null && m.modCommands && !s.settings.modCommands) {
         S.notices.mod = { level: 'warn', text: 'Mod commands stay off: a lane command is also a mod command word. Change the join command first.' };
       }
@@ -1667,7 +1670,7 @@
         li.querySelector('.text').textContent = e.text;
         li.classList.toggle('picked', q.picked === e.id);
         li.classList.toggle('now', !!(ps && ps.id === e.id));
-        setThumb(li, li.querySelector('.user'), window.__chatqImg && (yt || l.type === 'songs') ? e.vid : '', 'othumb');
+        setThumb(li, li.querySelector('.user'), window.__chatqImg && yt ? e.vid : '' /* viewer-chosen thumbnails only for approved items in a YouTube lane (isPublic filtered above) */, 'othumb');
       }, true);
       const more = open.length - shown.length;
       n.more.hidden = more <= 0;
@@ -1829,7 +1832,7 @@
       card.classList.remove('swap'); void card.offsetWidth; card.classList.add('swap');
     }
     const art = $('npArt');
-    const vid = cur && window.__chatqImg ? cur.vid : '';
+    const vid = cur && l.type === 'youtube' && window.__chatqImg ? cur.vid : ''; // song-lane items: text only, never a viewer-chosen thumbnail
     const img = art.querySelector('img');
     if (!vid && img) img.remove();
     else if (vid && (!img || img.dataset.vid !== vid)) { if (img) img.remove(); art.appendChild(thumbNode(vid, 'np-thumb')); }
@@ -2279,6 +2282,12 @@
       $('relayConfirm').hidden = true;
       if (origin) act({ op: 'settings', patch: { relayUrl: origin, chatSource: 'relay' } });
     });
+    $('keyUrlAcceptBtn').addEventListener('click', function () {
+      const href = $('keyUrlConfirm')._href;
+      $('keyUrlConfirm').hidden = true;
+      if (href) act({ op: 'settings', patch: { keyUrl: href } });
+    });
+    $('keyUrlRejectBtn').addEventListener('click', function () { $('keyUrlConfirm').hidden = true; });
     $('relayRejectBtn').addEventListener('click', function () { $('relayConfirm').hidden = true; });
     setInterval(render, 15000); // refresh "joined Xm ago"
   }
@@ -2737,6 +2746,7 @@
       source = pusherSource;
       applyUrlSettings();
       applyUrlRelay();
+      applyUrlKeyUrl();
       if ((role === 'overlay' || role === 'nowplaying') && !S.settings.channel && !S.settings.roomId) setNotice('conn', 'bad', 'No channel set. Add ?channel=yourname to this URL.');
       if (P.has('code') || P.has('error')) finishSignIn(); else syncConnection();
       refreshRelayInfo();
@@ -2795,6 +2805,17 @@
       $('relayConfirm')._origin = origin;
       $('relayConfirm').hidden = false;
     }
+  }
+
+  // A ?keyUrl= link on the admin page is a request to repoint where the chat key comes from: ask first (https only).
+  function applyUrlKeyUrl() {
+    if (role !== 'admin' || !P.has('keyUrl')) return;
+    const href = Core.normalizeKeyUrl(P.get('keyUrl'));
+    if (!href) { S.notices.keyurl = { level: 'warn', text: 'The keyUrl in this URL was ignored: it must be a plain https:// address.' }; return; }
+    if (href === S.settings.keyUrl) return;
+    $('keyUrlConfirmHost').textContent = new URL(href).host;
+    $('keyUrlConfirm')._href = href;
+    $('keyUrlConfirm').hidden = false;
   }
 
   // v3: back from Kick's sign-in page (?code=&state=, or ?error=).

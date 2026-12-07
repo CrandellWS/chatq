@@ -13,6 +13,12 @@
 
 ## Unreleased (approval and names)
 
+### Pre-publish round
+- `?keyUrl=` on the admin page now asks (Use this host / Ignore, https only) instead of applying silently.
+- Song-lane requests never show a viewer-chosen YouTube thumbnail on stream (text only); only approved items in a YouTube lane do.
+- First run without a Kick chat key shows a one-line setup hint with a README link.
+- The internal live-test checklist moved out of the repo.
+
 ### Fixed
 - **Approval is mandatory.** YouTube lanes no longer autoplay viewer requests: every chat request is held until the streamer approves it, the player only plays approved entries (a stored `hold:false` is ignored), and held requests are not drawn on the stream overlay.
 - Per-viewer limits now use a normalized name (NFKC, case fold, invisible characters removed, look-alike letters mapped), so Unicode name variants no longer bypass them.

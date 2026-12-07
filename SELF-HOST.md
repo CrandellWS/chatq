@@ -3,7 +3,7 @@
 > **UNVERIFIED note.** These steps follow Kick's and Cloudflare's documentation
 > as of November 2026. They have not yet been done end to end against live Kick.
 > Menu names may have moved. Kick details that still need a live check are
-> listed in [LIVE-TEST.md](LIVE-TEST.md).
+> still to be checked against live Kick (see the relay notes in SECURITY.md).
 
 ## What you are building, and why
 

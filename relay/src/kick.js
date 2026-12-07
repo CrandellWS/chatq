@@ -353,7 +353,7 @@ export async function identify(token, env, { wantScopes = true } = {}) {
   const name = typeof user?.name === 'string' ? user.name.slice(0, 64) : null;
   // UNVERIFIED: that the users endpoint with no query returns the TOKEN OWNER
   // (not an arbitrary user) and that introspect returns the real granted scopes.
-  // Both are on the LIVE-TEST.md checklist.
+  // Both are on the first-live-run checklist.
   return { broadcasterId: bid, scopes, expiresIn, name };
 }
 

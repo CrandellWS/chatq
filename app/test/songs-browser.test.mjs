@@ -126,8 +126,8 @@ test('a video id in a song request: thumbnail from the validated id only; CSP ga
   await feed(np, 'ann', '!sr dQw4w9WgXcQ');
   await feed(np, 'bo', '!sr Radioactive');
   await feed(np, 'cy', '!sr "><img src=x>');
-  await np.waitFor("!!document.querySelector('#npArt img.np-thumb')");
-  assert.equal(await np.eval("document.querySelector('#npArt img.np-thumb').src"), 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+  await np.waitFor("document.getElementById('npTitle').textContent === 'YouTube video dQw4w9WgXcQ'");
+  assert.equal(await np.eval("document.querySelectorAll('img').length"), 0, 'song lane: text only, no viewer-chosen thumbnail on stream');
   assert.equal(await txt(np, '#npTitle'), 'YouTube video dQw4w9WgXcQ');
   assert.deepEqual(await np.eval("JSON.stringify(__chatqTest.queue('songs').entries.map(e => e.vid))").then(JSON.parse), ['dQw4w9WgXcQ', '', '']);
   await np.close(); await page.close();

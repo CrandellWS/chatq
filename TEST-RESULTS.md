@@ -92,7 +92,7 @@ Google Chrome 155.0.8059.84 headless.
 - Hub expiry test: the client waited for a close frame that Miniflare delivers late; the client now reconnects on the `token_expired` message itself.
 
 ## NOT RUN (and why)
-- Anything against **live Kick** (all of [LIVE-TEST.md](LIVE-TEST.md)): no Kick app was touched or created, by instruction.
+- Anything against **live Kick** (the whole live-run checklist): no Kick app was touched or created, by instruction.
 - **`wrangler dev`** itself: integration tests use Miniflare (the same workerd runtime wrangler dev uses) driven from Node, offline. `wrangler dev`, `wrangler login`, `wrangler deploy`, `wrangler secret put`, any tunnel: not run, by instruction.
 - **Cloudflare free-plan limits / real CPU accounting**, WAF rule: needs a deployment.
 - **Pusher (public feed) path against real Kick**: not re-run here; v2's live check earlier tonight is the evidence. Its code is unchanged apart from source selection.

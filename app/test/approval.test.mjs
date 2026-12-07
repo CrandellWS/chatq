@@ -134,3 +134,48 @@ test('provider lanes: chat tracks are unapproved, hand-added ones approved, name
     assert.equal(Core.isApproved(Core.addEntry(q, lane, { user: 'me', text, manual: true }, 4).entry), true);
   }
 });
+
+test('prepublish: ?keyUrl= on the admin page is NOT applied silently; Accept applies it; http is refused', async (t) => {
+  if (!chrome) return t.skip('NOT RUN: no Chrome');
+  const page = await chrome.newPage({ isolated: true });
+  await page.goto(`${web.url}/index.html?test=1&admin=true&channel=x&keyUrl=${encodeURIComponent('https://keys.example.net/k')}`);
+  await page.waitFor("!!window.__chatqTest");
+  await page.waitFor("!document.getElementById('keyUrlConfirm').hidden");
+  assert.equal(await page.eval("document.getElementById('keyUrlConfirmHost').textContent"), 'keys.example.net');
+  assert.equal(await page.eval("JSON.parse(localStorage.getItem('chatqueue_settings') || '{}').keyUrl || ''"), '', 'nothing stored before Accept');
+  await page.eval("document.getElementById('keyUrlRejectBtn').click(), true");
+  assert.equal(await page.eval("JSON.parse(localStorage.getItem('chatqueue_settings') || '{}').keyUrl || ''"), '');
+  await page.goto(`${web.url}/index.html?test=1&admin=true&channel=x&keyUrl=${encodeURIComponent('https://keys.example.net/k')}`);
+  await page.waitFor("!document.getElementById('keyUrlConfirm').hidden");
+  await page.eval("document.getElementById('keyUrlAcceptBtn').click(), true");
+  await page.waitFor("(JSON.parse(localStorage.getItem('chatqueue_settings') || '{}').keyUrl || '').startsWith('https://keys.example.net')");
+  await page.goto(`${web.url}/index.html?test=1&admin=true&channel=x&keyUrl=${encodeURIComponent('http://evil.example/k')}`);
+  await page.waitFor("!!window.__chatqTest");
+  assert.equal(await page.eval("document.getElementById('keyUrlConfirm').hidden"), true, 'http is not even offered');
+  await page.close();
+});
+
+test('prepublish: no Kick chat key configured shows a one-line setup hint with a README link', async (t) => {
+  if (!chrome) return t.skip('NOT RUN: no Chrome');
+  const page = await chrome.newPage({ isolated: true });
+  await page.goto(`${web.url}/index.html?test=1&admin=true&channel=somechannel`);
+  await page.waitFor("!!window.__chatqTest");
+  await page.waitFor("/Setup needed.*chat key/.test(document.getElementById('notice').textContent)");
+  assert.equal(await page.eval("document.querySelectorAll('#notice a[href*=\"README.md#kick-chat-key\"]').length > 0"), true);
+  await page.close();
+});
+
+test('prepublish: song-lane requests never draw a viewer-chosen YouTube thumbnail on stream (text only)', async (t) => {
+  if (!chrome) return t.skip('NOT RUN: no Chrome');
+  const lane = { id: 'songs', name: 'Songs', command: '!sr', type: 'songs', open: true, cooldownSecs: 0 };
+  const ov = await overlayPage([lane], '?test=1&admin=false&lane=songs&channel=x&bg=transparent');
+  await feed(ov, 'rando', '!sr ' + ID);
+  await ov.waitFor("document.querySelectorAll('.ov-row').length === 1");
+  assert.equal(await ov.eval("document.querySelectorAll('.ov-row img, img').length"), 0);
+  await ov.close();
+  const np = await overlayPage([lane], '?test=1&view=nowplaying&lane=songs');
+  await feed(np, 'rando', '!sr ' + ID);
+  await np.waitFor("document.getElementById('npTitle').textContent !== 'Nothing queued yet'");
+  assert.equal(await np.eval("document.querySelectorAll('img').length"), 0);
+  await np.close();
+});

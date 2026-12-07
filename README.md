@@ -304,7 +304,7 @@ The test suite fails if the two drift.
 - The relay's Kick API details (users endpoint, introspect, subscription list and
   delete shapes, webhook timestamp format, badge payload) follow Kick's docs and
   best guesses; every guess is marked `UNVERIFIED` in `relay/src/kick.js`. The
-  first live run must check them: [LIVE-TEST.md](LIVE-TEST.md).
+  the first live run must check them.
 - One Kick app has one webhook URL and an unverified app can hold 1,000
   `chat.message.sent` subscriptions.
 - Cloudflare free plan: 100,000 Worker requests a day; every chat message in a

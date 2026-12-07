@@ -334,6 +334,13 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       <button id="relayRejectBtn" type="button" class="btn small">Ignore</button></p>
   </div>
 
+  <div id="keyUrlConfirm" class="notice" hidden>
+    <p class="bad">This link asks ChatQ to fetch its Kick chat key from <code id="keyUrlConfirmHost"></code>.
+      Only accept a host you trust: it decides which chat ChatQ believes it is reading.
+      <button id="keyUrlAcceptBtn" type="button" class="btn small">Use this host</button>
+      <button id="keyUrlRejectBtn" type="button" class="btn small">Ignore</button></p>
+  </div>
+
   <div class="status" aria-label="Connection status">
     <span class="chip" id="stLookup" data-state="idle">Lookup</span>
     <span class="chip" id="stSocket" data-state="idle">Socket</span>
