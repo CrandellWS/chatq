@@ -102,3 +102,13 @@ Google Chrome 155.0.8059.84 headless.
 - **Browser keepalive unsubscribe on tab close** (`pagehide` + preflighted keepalive request): not exercised by the tests (sign-out and Disconnect paths are).
 - **Web Locks single-sender with two tabs in one browser**: logic present, not tested with two tabs.
 - Layout/visual checks at phone width, and of the lane tabs, lane editors, Now playing panel and the overlay with a video (no screenshots were reviewed).
+
+## v3.2.0 addendum (2026-12-07): song requests, Now Playing, learn page
+
+Full suite under `taskset -c 6-11`: 137 tests, 0 failures (120 before). New: `app/test/songs.test.mjs` (9: parsing, YouTube-id routing,
+per-viewer limit, cooldown, hostile text, `!song` setting), `app/test/songs-browser.test.mjs` (7, headless Chrome: Now Playing follows Done,
+limits through the page, XSS payloads in text and usernames on the admin page, queue overlay and card, thumbnail CSP, `!song` pop, URL
+parameters, learn.html with 0 console errors), `relay/test/integration/songs-e2e.test.mjs` (signed mock-Kick webhooks to the real page;
+nothing is posted to Kick). Live, read-only: a headless page subscribed to Kick's public feed for chatroom 23605326 (key from the
+published key file): lookup/socket/subscription ok, 0 exceptions, 0 console errors, nothing sent. NOT tested: real YouTube thumbnails
+(network blocked in tests), OBS itself, a live viewer typing `!sr`.

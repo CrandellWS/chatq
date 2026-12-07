@@ -15,12 +15,14 @@
      one <meta http-equiv="Content-Security-Policy" content="..."> line (see README, "Key worker").
      YouTube lane: ONLY when a saved lane has type "youtube" (or the URL has yt=1) the policy also allows the IFrame
      API script (script-src https://www.youtube.com), the player frame (frame-src https://www.youtube-nocookie.com
-     https://www.youtube.com) and thumbnails (img-src https://i.ytimg.com). Nothing else. Without a YouTube lane the
+     https://www.youtube.com) and thumbnails (img-src https://i.ytimg.com). Nothing else. A SONG lane (or the Now Playing
+     overlay) adds ONLY the thumbnail host, because a song request can be a video id. Without a YouTube lane the
      policy is byte for byte the one it was before lanes existed. -->
 <script>
 'use strict';
 (function () {
   var yt = false;
+  var img = false; // thumbnails only (img-src https://i.ytimg.com): song lanes and the Now Playing overlay show them; no scripts, no frames
   var origins = [];
   var relay = [];
   function addRelay(u) {
@@ -51,17 +53,19 @@
     try { saved = JSON.parse(window.localStorage.getItem('chatqueue_settings') || 'null'); } catch (e) { saved = null; }
     if (saved && typeof saved === 'object') add(saved.keyUrl);
     if (new URLSearchParams(location.search).get('yt') === '1') yt = true;
-    if (saved && Array.isArray(saved.lanes)) saved.lanes.forEach(function (l) { if (l && l.type === 'youtube') yt = true; });
+    if (saved && Array.isArray(saved.lanes)) saved.lanes.forEach(function (l) { if (l && l.type === 'youtube') yt = true; if (l && l.type === 'songs') img = true; });
+    if (new URLSearchParams(location.search).has('sr') || new URLSearchParams(location.search).get('view') === 'nowplaying') img = true;
     addRelay(new URLSearchParams(location.search).get('relay'));
     if (saved && typeof saved === 'object') addRelay(saved.relayUrl);
-  } catch (e) { origins = []; relay = []; yt = false; }
+  } catch (e) { origins = []; relay = []; yt = false; img = false; }
   var extra = origins.concat(relay);
   var m = document.createElement('meta');
   m.httpEquiv = 'Content-Security-Policy';
   m.content = "default-src 'none'; script-src 'unsafe-inline'" + (yt ? ' https://www.youtube.com' : '') +
     "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (extra.length ? ' ' + extra.join(' ') : '') +
     (yt ? '; frame-src https://www.youtube-nocookie.com https://www.youtube.com' : '') +
-    '; img-src data:' + (yt ? ' https://i.ytimg.com' : '') + "; base-uri 'none'; form-action 'none'";
+    '; img-src data:' + (yt || img ? ' https://i.ytimg.com' : '') + "; base-uri 'none'; form-action 'none'";
+  window.__chatqImg = yt || img; // the app only builds thumbnail <img> tags if this policy allows them
   window.__chatqYt = yt; // the app only loads the YouTube player if this policy allows it
   document.head.appendChild(m);
   window.__chatqKeyOrigins = origins.slice(); // read by the app: a keyUrl is only fetched if its origin is allowed here
@@ -252,6 +256,37 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 @keyframes qOut{from{opacity:1;max-height:3em}to{opacity:0;transform:translateX(.8em);max-height:0;padding-top:0;padding-bottom:0;margin:0}}
 @media (prefers-reduced-motion:reduce){.enter,.leave{animation-duration:.01s}}
 
+/* ---------- Now Playing card (OBS) ----------
+   To recolor it, change the four --np-* values below (that is exercise 2 in learn.html). */
+.nowplaying{--np-accent:#53fc18;--np-bg:rgba(14,16,20,.82);--np-text:#ffffff;--np-muted:#b4bccb;
+  position:relative;height:100vh;width:100vw;overflow:hidden;display:flex;align-items:flex-start;padding:.6em;
+  font-size:clamp(12px, min(4.2vh, 2.4vw), 40px);line-height:1.25;color:var(--np-text)}
+.np-card{width:min(100%,26em);border-radius:1em;background:var(--np-bg);border:.12em solid rgba(255,255,255,.1);overflow:hidden;
+  box-shadow:0 .5em 1.5em rgba(0,0,0,.35);opacity:0;transform:translateY(-.8em) scale(.98);transition:opacity .35s ease,transform .35s ease}
+.np-card.shown{opacity:1;transform:none}
+.np-card.pulse{animation:npPulse .6s ease-out}
+@keyframes npPulse{0%{transform:scale(.96)}60%{transform:scale(1.02)}100%{transform:none}}
+.np-now{display:flex;gap:.8em;align-items:center;padding:.8em}
+.np-art{flex:0 0 auto;width:5.2em;height:5.2em;border-radius:.6em;background:linear-gradient(135deg,var(--np-accent),#7c5cff);display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}
+.np-art::before{content:"";width:1.6em;height:1.6em;background:#0b1400;opacity:.75;clip-path:polygon(0 30%,35% 30%,70% 0,70% 100%,35% 70%,0 70%)} /* a little speaker icon: no image file needed */
+.np-art.has-thumb::before{display:none}
+.np-thumb{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.np-text{min-width:0;flex:1 1 auto}
+.np-label{font-size:.6em;font-weight:800;letter-spacing:.16em;color:var(--np-accent)}
+.np-title{font-size:1.35em;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;unicode-bidi:isolate}
+.np-artist{font-size:1em;color:var(--np-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;unicode-bidi:isolate}
+.np-by{font-size:.78em;color:var(--np-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;unicode-bidi:isolate}
+.np-card.swap .np-text{animation:qIn .45s ease-out}
+.np-nexthead{font-size:.6em;font-weight:800;letter-spacing:.16em;color:var(--np-muted);padding:.2em 1.3em .3em;border-top:.1em solid rgba(255,255,255,.08)}
+.np-next{list-style:none;margin:0;padding:0 .8em .7em;display:flex;flex-direction:column;gap:.2em}
+.np-row{display:flex;gap:.6em;align-items:baseline;padding:.15em .5em;border-radius:.4em;overflow:hidden}
+.np-pos{font-weight:800;color:var(--np-accent);min-width:1em}
+.np-rtext{display:flex;gap:.6em;align-items:baseline;min-width:0;flex:1 1 auto}
+.np-rtitle{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;unicode-bidi:isolate}
+.np-rby{font-size:.78em;color:var(--np-muted);white-space:nowrap;margin-left:auto;max-width:35%;overflow:hidden;text-overflow:ellipsis;unicode-bidi:isolate}
+.np-err{position:absolute;bottom:.4em;left:.6em;font-size:.7em;color:var(--bad)}
+@media (prefers-reduced-motion:reduce){.np-card,.np-card.pulse,.np-card.swap .np-text{animation-duration:.01s;transition-duration:.01s}}
+
 /* ---------- self-test ---------- */
 .selftest{max-width:900px;margin:0 auto;padding:16px}
 .selftest li.ok{color:var(--good)} .selftest li.bad{color:var(--bad);font-weight:700}
@@ -417,7 +452,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       <label for="laneAddCmd" class="vh">Lane chat command</label>
       <input id="laneAddCmd" type="text" placeholder="!command" maxlength="25" spellcheck="false" autocapitalize="off">
       <label for="laneAddType" class="vh">Lane type</label>
-      <select id="laneAddType"><option value="text">Text queue (songs, games, anything)</option><option value="youtube">YouTube videos</option></select>
+      <select id="laneAddType"><option value="text">Text queue (songs, games, anything)</option><option value="songs">Song requests (!sr artist - title)</option><option value="youtube">YouTube videos</option></select>
       <button type="submit" class="btn">Add lane</button>
     </form>
     <span class="err" id="laneAddErr" aria-live="polite"></span>
@@ -430,6 +465,15 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       <div class="field">
         <label for="setRows">Overlay rows</label>
         <input id="setRows" type="number" min="1" max="30" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="setNowCmd">Now Playing command (shows the card for a few seconds; empty = off)</label>
+        <input id="setNowCmd" type="text" maxlength="25" spellcheck="false" autocapitalize="off" placeholder="!song">
+        <span class="err" id="setNowErr" aria-live="polite"></span>
+      </div>
+      <div class="field">
+        <label for="setNowSecs">Now Playing card seconds (2 to 60)</label>
+        <input id="setNowSecs" type="number" min="2" max="60" inputmode="numeric">
       </div>
       <div class="field">
         <label for="setTheme">Theme</label>
@@ -474,17 +518,20 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     <div class="urlrow"><input id="overlayUrl" type="text" readonly><button type="button" class="btn small" data-copy="overlayUrl">Copy</button></div>
     <label for="remoteUrl" class="hint" style="display:block;margin:0">Controls URL (OBS Custom Browser Dock)</label>
     <div class="urlrow"><input id="remoteUrl" type="text" readonly><button type="button" class="btn small" data-copy="remoteUrl">Copy</button></div>
+    <label for="nowUrl" class="hint" style="display:block;margin:0">Now Playing card URL (a second OBS Browser Source: current song + next 3)</label>
+    <div class="urlrow"><input id="nowUrl" type="text" readonly><button type="button" class="btn small" data-copy="nowUrl">Copy</button></div>
     <ol class="steps">
       <li>In OBS: Sources, +, Browser. Paste the <b>Overlay URL</b>. Untick "Local file". Set width/height to the size you want.</li>
       <li>In OBS: Docks (or View, Docks), Custom Browser Docks. Paste the <b>Controls URL</b>. You now run the queue from inside OBS.</li>
       <li>Tell chat: <code id="cmdShow2">!q</code> to join.</li>
     </ol>
+    <p class="hint">Song requests: add a lane of type <i>Song requests</i> (Lanes, above), then paste the <b>Now Playing card URL</b> as another Browser Source (about 520 x 420). Add <code>&amp;pop=1</code> to show the card only when someone types your <i>Now Playing command</i> (Settings). New to this? <a href="learn.html">How ChatQ works and how to build your own</a>.</p>
     <p class="hint">The overlay in OBS listens to chat by itself, so OBS is all you need open. This page and the OBS overlay keep <b>separate</b> lists unless you use the OBS dock for controls.</p>
   </section>
 
   <footer>
     <span id="footRole">ChatQ only listens while this page or the OBS overlay is open. It never posts in chat unless you sign in and turn on Reply in chat.</span>
-    <br>ChatQ <span id="appVersion">v2.0.0</span> &middot; <a href="?selftest=1">Run self-test</a>
+    <br>ChatQ <span id="appVersion">v2.0.0</span> &middot; <a href="?selftest=1">Run self-test</a> &middot; <a href="learn.html">Learn how it works</a>
   </footer>
 </main>
 
@@ -496,6 +543,23 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     <div class="ovb-names" id="ovbNames" dir="auto"></div>
     <div class="ovb-fp" id="ovbFp"></div>
   </div>
+</div>
+
+<div id="nowplaying" class="nowplaying" hidden aria-live="polite">
+  <div class="np-card" id="npCard">
+    <div class="np-now">
+      <div class="np-art" id="npArt"></div>
+      <div class="np-text">
+        <div class="np-label">NOW PLAYING</div>
+        <div class="np-title" id="npTitle" dir="auto"></div>
+        <div class="np-artist" id="npArtist" dir="auto" hidden></div>
+        <div class="np-by" id="npBy" dir="auto"></div>
+      </div>
+    </div>
+    <div class="np-nexthead" id="npNextHead" hidden>UP NEXT</div>
+    <ol class="np-next" id="npNext"></ol>
+  </div>
+  <div class="np-err" id="npErr" hidden></div>
 </div>
 
 <section id="selftest" class="selftest" hidden>

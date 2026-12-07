@@ -9,6 +9,10 @@ draw, CSV export and optional mod commands. Several queues ("lanes") are optiona
 ChatQ is one HTML file (`app/index.html`). It needs no account, no server and no
 build to use.
 
+New here, or want to make your own? **[Learn how ChatQ works](app/learn.html)** (plain English: how chat flows, what each
+file does, three small exercises, a free GitHub Pages link, and AI prompts that work on these files). Song requests
+(`!sr`) and an OBS **Now Playing** card are described below.
+
 ## Two ways to run it
 
 | | **No sign-in (default)** | **Sign in with Kick (optional)** |
@@ -183,6 +187,37 @@ for thumbnails.) A policy cannot change after load: if you add a YouTube lane to
 you to reload that page and the OBS overlay. Whether the API script also needs other hosts was **not** checked against live
 YouTube (see TEST-RESULTS.md); if the player never starts, the browser console names the blocked host.
 
+## Song requests and the Now Playing card
+
+Add a lane of type **Song requests** (Lanes, suggested command `!sr`; `!q` keeps working next to it). Viewers type
+**`!sr artist - title`** (any free text). Rules, per lane and all editable in the lane's settings:
+
+- **Active requests per viewer** (default 1): a viewer with a request still waiting cannot add another until it is done or removed.
+- **Cooldown** between one viewer's requests (default 30 seconds, 0 = none). It counts from their last request even after
+  that song was played.
+- Max songs in the queue, open/closed, overlay visibility, like every lane. Your own *Add by hand* skips the viewer limits.
+- If the text is a **YouTube video code or link** it goes to your **YouTube lane** when you have one (so it gets that lane's
+  approval switch and player). With no YouTube lane it stays a song request and shows the thumbnail. A bare 11-letter word
+  such as a song called "Radioactive" is not mistaken for a video code (a bare code needs a digit, `-`, `_` or a capital
+  letter inside it; a pasted link always counts).
+- Nothing plays by itself: a song request is a line in your list until **you** play the song and press **Done**.
+  There is no API key and no title lookup anywhere.
+
+The command can also be set by URL, like `cmd`: `?sr=!request&srmax=2&srcool=15` (creates the songs lane if the page has none).
+The OBS URLs ChatQ shows already include these.
+
+**Now Playing card:** *Show it on stream (OBS)* has a **Now Playing card URL** (`?view=nowplaying&lane=<id>&bg=transparent`).
+Add it as its own Browser Source (about 520 x 420). It shows the current song (requester, title and artist, or the YouTube
+thumbnail), and the **next 3**, and moves on when you press Done in your OBS dock (same browser, same saved queue). Options:
+`&pop=1` hides the card until a viewer types your **Now Playing command**, `&idle=hide` hides it when the queue is empty, and the
+four `--np-*` colors at the top of the `.nowplaying` CSS are the easy way to recolor it. The optional **Now Playing command**
+(Settings, for example `!song`, or `&song=!song&songsecs=8` in the URL) pops the card for a few seconds. It is display only:
+it never changes the queue and never posts in chat. A request held for your approval is never shown on stream.
+
+**Copyright:** playing other people's music or videos on a live stream can break copyright rules, and the risk falls on you,
+the streamer, not on ChatQ or the viewer who asked. Some YouTube videos also cannot be embedded. Only play what you have the
+right to play.
+
 ## The honest token statement
 
 With sign-in, your Kick tokens are stored **in your browser only** (localStorage
@@ -200,7 +235,8 @@ free Cloudflare account ([SELF-HOST.md](SELF-HOST.md)).
 
 ```
 app/            ChatQ page. index.html is built from app/src by app/build.mjs (one file, no dependencies)
-  src/          core.js (queue, lanes, YouTube ids), replies.js (reply logic), youtube.js (play-queue state machine),
+  learn.html    the plain-English guide for people who want to build their own (no JavaScript, own strict CSP)
+  src/          core.js (queue, lanes, song requests, YouTube ids), replies.js (reply logic), youtube.js (play-queue state machine),
                 kick-relay-client.js (sign-in), app.js (UI)
   test/         unit tests + in-page self-test in headless Chrome
 relay/          Cloudflare Worker + Hub Durable Object (SQLite), wrangler.toml with placeholders only

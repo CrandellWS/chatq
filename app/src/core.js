@@ -1,5 +1,26 @@
 'use strict';
 /* =====================================================================
+ * LEARNER'S TOUR (read this first; the full guide is learn.html)
+ *
+ * This file is the RULES of ChatQ. It has no screen and no network: you give a function some text or a queue, it gives
+ * you an answer. That makes it easy to read and easy to test.
+ *
+ * The trip a chat message takes through this file:
+ *   1. routeCommand(settings, "!sr Queen - Halo")  -> which lane is this for, and what text came after the command?
+ *        (it uses matchCommand(), the little "does the message start with this command?" check)
+ *   2. addEntry(queue, lane, { user, text }, now)  -> apply that lane's rules and add the request, or refuse it.
+ *        - normal lanes ("text"):  one open spot per viewer, a new message replaces their old text
+ *        - "youtube" lanes:       the text must be a video id (addVideo)
+ *        - "songs" lanes:         free text "artist - title" with a per-viewer limit and a cooldown (addSong)
+ *   3. the page (app.js) saves the queue and redraws.
+ *
+ * Words you will see:
+ *   lane   = one queue with its own command (!q, !sr, !yt). Settings hold a list of lanes.
+ *   entry  = one request in a queue: { user, text, joinedAt, status: 'open' | 'done', ... }
+ *   sanitize*() = "take whatever came out of storage or chat and make it safe and valid". Chat text and usernames are
+ *                 UNTRUSTED, so they always pass through cleanText()/cleanUser() before they are stored.
+ * ===================================================================== */
+/* =====================================================================
  * CORE: pure functions (no DOM, no network). Inlined into index.html as
  * <script id="chatq-core">. Unit tested by ?selftest=1 and in Node.
  * (From ChatQ v2; unchanged except that the constants it needs live here.)
@@ -28,7 +49,10 @@
       // new in v3: optional "Sign in with Kick" relay and replies (replies are always OFF by default)
       chatSource: 'pusher', relayUrl: '', replies: false, replyTpl: null, replyClosed: false,
       // new in v3.1: lanes. command/open/maxEntries/textMode/title above are read-only mirrors of the FIRST lane.
-      lanes: null
+      lanes: null,
+      // new in v3.2: the optional "!song" chat command that pops the Now Playing card (display only: it never posts in chat)
+      // and how many seconds the card stays up. '' = off.
+      nowCmd: '', nowSecs: 8
     };
     // Mod command words are fixed (the "!" prefix is the same as the join command's, which always starts with "!").
     const MOD_WORDS = ['next', 'clear', 'open', 'close', 'draw'];
@@ -42,8 +66,9 @@
       return /^![^\s]{1,24}$/.test(c) ? c : null;
     }
 
-    // If `message` (trimmed) starts with `command` followed by whitespace or end, return the rest
-    // (trimmed, possibly ''). Otherwise null. Case-insensitive. Regex characters in the command are escaped.
+    // THE command check. If `message` (trimmed) starts with `command` followed by whitespace or the end, return the rest
+    // (trimmed, possibly ''). Otherwise null. Case-insensitive: matchCommand('!SR Halo', '!sr') gives 'Halo', and
+    // matchCommand('!sry', '!sr') gives null (so "!q" never swallows "!queue"). Regex characters in the command are escaped.
     function matchCommand(message, command) {
       const t = String(message == null ? '' : message).trim();
       const re = new RegExp('^' + escapeRegExp(command) + '(?:\\s|$)', 'i');
@@ -116,19 +141,24 @@
     /* ---------- lanes (schema v3) ----------
      * A lane is one queue with its own chat command. Every install has at least one (the first is the "default
      * lane": it is what old data migrates into, what mod commands and !pos use when no lane is named).
-     * lane = { id, name, command, type: 'text'|'youtube', open, maxEntries, textMode, overlay,
-     *          perViewer, hold, maxPlayMins, playInOverlay }   (the last three only matter for 'youtube') */
+     * lane = { id, name, command, type: 'text'|'youtube'|'songs', open, maxEntries, textMode, overlay,
+     *          perViewer, hold, maxPlayMins, playInOverlay, cooldownSecs }
+     *   hold / maxPlayMins / playInOverlay only matter for 'youtube'; perViewer matters for 'youtube' and 'songs';
+     *   cooldownSecs only for 'songs'. To add a NEW lane type, see "add a new lane" in learn.html. */
     function validId(id) { return typeof id === 'string' && /^[a-z0-9_-]{1,24}$/.test(id) && id !== '__proto__' && id !== 'constructor' && id !== 'prototype'; }
     function defaultLane(over) {
       return Object.assign({ id: DEFAULT_LANE_ID, name: 'Queue', command: '!q', type: 'text', open: true, maxEntries: MAX_ENTRIES_CAP,
-        textMode: true, overlay: true, perViewer: 1, hold: false, maxPlayMins: 0, playInOverlay: false, volume: 100 }, over || {});
+        textMode: true, overlay: true, perViewer: 1, hold: false, maxPlayMins: 0, playInOverlay: false, volume: 100, cooldownSecs: 30 }, over || {});
     }
     function typeDefaults(type) {
-      return type === 'youtube' ? { name: 'YouTube', command: '!yt', type: 'youtube', maxEntries: 50, textMode: false } : { name: 'Queue', command: '!q', type: 'text' };
+      if (type === 'youtube') return { name: 'YouTube', command: '!yt', type: 'youtube', maxEntries: 50, textMode: false };
+      if (type === 'songs') return { name: 'Songs', command: '!sr', type: 'songs', maxEntries: 50, textMode: true };
+      return { name: 'Queue', command: '!q', type: 'text' };
     }
+    function laneType(t) { return t === 'youtube' ? 'youtube' : t === 'songs' ? 'songs' : 'text'; }
     function sanitizeLane(raw) {
       if (!isObj(raw) || !validId(raw.id)) return null;
-      const type = raw.type === 'youtube' ? 'youtube' : 'text';
+      const type = laneType(raw.type);
       const d = defaultLane(typeDefaults(type));
       const command = normalizeCommand(raw.command);
       if (!command) return null;
@@ -136,9 +166,10 @@
         id: raw.id, name: cleanText(raw.name, 24) || d.name, command: command, type: type,
         open: typeof raw.open === 'boolean' ? raw.open : true,
         maxEntries: clampInt(raw.maxEntries, 1, MAX_ENTRIES_CAP, d.maxEntries),
-        textMode: type === 'youtube' ? false : (typeof raw.textMode === 'boolean' ? raw.textMode : true),
+        textMode: type === 'youtube' ? false : type === 'songs' ? true : (typeof raw.textMode === 'boolean' ? raw.textMode : true),
         overlay: typeof raw.overlay === 'boolean' ? raw.overlay : true,
-        perViewer: type === 'youtube' ? clampInt(raw.perViewer, 1, 10, 1) : 1,
+        perViewer: type === 'youtube' || type === 'songs' ? clampInt(raw.perViewer, 1, 10, 1) : 1,
+        cooldownSecs: type === 'songs' ? clampInt(raw.cooldownSecs, 0, 3600, 30) : 30,
         hold: type === 'youtube' && raw.hold === true,
         maxPlayMins: type === 'youtube' ? clampInt(raw.maxPlayMins, 0, 600, 0) : 0,
         volume: type === 'youtube' ? clampInt(raw.volume, 0, 100, 100) : 100,
@@ -174,11 +205,20 @@
     }
     function defaultLaneOf(settings) { return settings.lanes[0]; }
     // Which lane does a chat message belong to? { lane, rest } or null. Commands are unique, so at most one matches.
+    // This is the first stop for every chat message. To rename a command you never touch this function: the command
+    // text lives in the lane's settings, and matchCommand() just compares against it.
     function routeCommand(settings, message) {
       const lanes = settings && Array.isArray(settings.lanes) ? settings.lanes : [];
       for (let i = 0; i < lanes.length; i++) {
         const rest = matchCommand(message, lanes[i].command);
-        if (rest !== null) return { lane: lanes[i], rest: rest };
+        if (rest === null) continue;
+        // A song request that is really a YouTube id or link goes to the YouTube lane (if there is one): that lane
+        // has the thumbnail, the player and the "hold for approval" switch. Without a YouTube lane it stays a song.
+        if (lanes[i].type === 'songs' && songVideoId(rest)) {
+          const yt = lanes.find(function (l) { return l.type === 'youtube'; });
+          if (yt) return { lane: yt, rest: rest };
+        }
+        return { lane: lanes[i], rest: rest };
       }
       return null;
     }
@@ -189,6 +229,7 @@
       const c = normalizeCommand(command);
       if (!c) return 'Use ! plus 1 to 24 characters, no spaces (for example !q, !sr, !yt).';
       if (settings.modCommands && modCollision(c)) return c + ' is a mod command word while mod commands are on.';
+      if (settings.nowCmd && c.toLowerCase() === settings.nowCmd.toLowerCase()) return c + ' is already the Now Playing command.';
       const clash = settings.lanes.find(function (l) { return l.id !== exceptId && l.command.toLowerCase() === c.toLowerCase(); });
       if (clash) return c + ' is already the command of the lane "' + clash.name + '".';
       return '';
@@ -196,7 +237,7 @@
     // Lane edits return { ok, lanes, lane?, error? } and never touch their input.
     function addLane(settings, spec) {
       if (settings.lanes.length >= MAX_LANES) return { ok: false, error: 'At most ' + MAX_LANES + ' lanes.' };
-      const type = spec && spec.type === 'youtube' ? 'youtube' : 'text';
+      const type = laneType(spec && spec.type);
       const err = checkLaneCommand(settings, spec && spec.command);
       if (err) return { ok: false, error: err };
       let id = validId(spec && spec.id) ? spec.id : laneId();
@@ -254,6 +295,15 @@
       } else if (['shorts', 'embed', 'live', 'v'].indexOf(parts[1]) !== -1) cand = parts[2];
       return typeof cand === 'string' && VID_RE.test(cand) ? cand : null;
     }
+    // In a SONG request an 11-letter word is usually a song ("Radioactive"), not a video id. A bare 11-character token only counts as an
+    // id when it looks random like one: it has a digit, "-", "_" or a capital letter after the first letter. Links always count.
+    function songVideoId(input) {
+      const vid = parseVideoId(input);
+      if (!vid) return null;
+      const tok = String(input).trim().split(/\s+/)[0];
+      if (tok === vid && !/[0-9_-]|.[A-Z]/.test(vid)) return null;
+      return vid;
+    }
     function thumbUrl(vid) { return VID_RE.test(vid) ? 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg' : ''; }
 
     function sanitizeSettings(raw) {
@@ -276,6 +326,9 @@
       s.lanes = sanitizeLanes(r.lanes, r);
       const L0 = s.lanes[0];
       s.command = L0.command; s.open = L0.open; s.maxEntries = L0.maxEntries; s.textMode = L0.textMode; s.title = L0.name; // mirrors
+      s.nowCmd = normalizeCommand(r.nowCmd) || '';
+      if (s.nowCmd && (s.lanes.some(function (l) { return l.command.toLowerCase() === s.nowCmd.toLowerCase(); }) || (s.modCommands && modCollision(s.nowCmd)))) s.nowCmd = ''; // a lane command wins
+      s.nowSecs = clampInt(r.nowSecs, 2, 60, DEFAULT_SETTINGS.nowSecs);
       if (s.modCommands && s.lanes.some(function (l) { return modCollision(l.command); })) s.modCommands = false; // collision: the join command wins
       s.drawCount = clampInt(r.drawCount, 1, DRAW_MAX_WINNERS, DEFAULT_SETTINGS.drawCount);
       if (typeof r.drawExclude === 'boolean') s.drawExclude = r.drawExclude;
@@ -365,11 +418,17 @@
       return true;
     }
 
+    // The second stop: put a request into a queue, applying the lane's rules.
     // input: { user, text, msgId?, id?, manual?, badges? }. Returns { ok, action|reason, entry? }.
+    //   ok:true  -> action is 'added', 'updated' (same viewer, new text) or 'unchanged'
+    //   ok:false -> reason is 'closed', 'full', 'duplicate', 'invalid', 'viewer_cap' or 'cooldown'
+    // `now` is passed in (instead of calling Date.now() in here) so tests can pretend time passes.
+    // Notice what is NOT here: nothing touches the screen. Chat text is cleaned by cleanText() and stored as plain text.
     function addEntry(q, settings, input, now) {
       if (input.msgId && !markSeen(q, input.msgId)) return { ok: false, reason: 'duplicate' };
       if (!settings.open && !input.manual) return { ok: false, reason: 'closed' };
       if (settings.type === 'youtube') return addVideo(q, settings, input, now);
+      if (settings.type === 'songs') return addSong(q, settings, input, now);
       const user = cleanUser(input.user);
       const key = user.toLowerCase();
       const text = settings.textMode ? cleanText(input.text, MAX_TEXT) : '';
@@ -417,6 +476,47 @@
         src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: vid, held: held, started: false };
       q.entries.push(entry);
       return { ok: true, action: 'added', entry: entry };
+    }
+    /* Song request lane ("!sr artist - title"). Rules, in this order:
+     *   1. nothing after the command -> ignored ('invalid');
+     *   2. the viewer already has `perViewer` open requests (default 1) -> refused ('viewer_cap'): finish or ask the
+     *      streamer to remove it first;
+     *   3. the viewer asked less than `cooldownSecs` ago (default 30) -> refused ('cooldown'). The time of their last
+     *      request is read from the entries themselves (open or done), so it needs no extra storage;
+     *   4. the lane is full -> refused ('full').
+     * A YouTube id or link as the text still lands here only when there is no YouTube lane (routeCommand sends it to
+     * the YouTube lane otherwise); the entry then keeps the id so the page can show the thumbnail.
+     * The streamer's own "Add by hand" (input.manual) skips rules 2 and 3. The text is cleaned by cleanText: it is
+     * never HTML, and the page only ever shows it with textContent. */
+    function addSong(q, lane, input, now) {
+      const vid = songVideoId(input.text);
+      const text = vid ? vid : cleanText(input.text, MAX_TEXT);
+      if (!text) return { ok: false, reason: 'invalid' };
+      const user = cleanUser(input.user);
+      const key = user.toLowerCase();
+      if (!input.manual) {
+        const cap = clampInt(lane.perViewer, 1, 10, 1);
+        const mine = q.entries.filter(function (e) { return e.user.toLowerCase() === key; });
+        if (mine.filter(function (e) { return e.status === 'open'; }).length >= cap) return { ok: false, reason: 'viewer_cap' };
+        const cool = clampInt(lane.cooldownSecs, 0, 3600, 30) * 1000;
+        const last = mine.reduce(function (m, e) { return Math.max(m, e.joinedAt || 0); }, 0);
+        if (cool > 0 && last && now - last < cool) return { ok: false, reason: 'cooldown', waitSecs: Math.ceil((cool - (now - last)) / 1000) };
+      }
+      if (openEntries(q).length >= Math.min(lane.maxEntries, MAX_ENTRIES_CAP)) return { ok: false, reason: 'full' };
+      let id = input.id || (input.msgId ? 'm_' + input.msgId : genId());
+      if (q.entries.some(function (e) { return e.id === id; })) id = genId();
+      const entry = { id: id.slice(0, 80), user: user, text: text, joinedAt: now, status: 'open', doneAt: null,
+        src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: vid || '', held: false, started: false };
+      q.entries.push(entry);
+      return { ok: true, action: 'added', entry: entry };
+    }
+    // "Artist - Title" -> { artist, title }. No " - " -> the whole text is the title. Pure text, never HTML.
+    function splitSong(text) {
+      const t = String(text == null ? '' : text).trim();
+      if (VID_RE.test(t)) return { artist: '', title: '' };
+      const i = t.search(/\s[-\u2013\u2014]\s/);
+      if (i < 0) return { artist: '', title: t };
+      return { artist: t.slice(0, i).trim(), title: t.slice(i + 3).trim() };
     }
     function markStarted(q, id) { const e = find(q, id); if (!e || e.status !== 'open') return false; e.started = true; return true; }
     function setHeld(q, id, held) { const e = find(q, id); if (!e || e.status !== 'open') return false; e.held = !!held; return true; }
@@ -776,7 +876,9 @@
       // v3 lanes + YouTube
       DEFAULT_LANE_ID: DEFAULT_LANE_ID, MAX_LANES: MAX_LANES, validId: validId, defaultLane: defaultLane, sanitizeLane: sanitizeLane, sanitizeLanes: sanitizeLanes,
       findLane: findLane, newLaneId: laneId, routeCommand: routeCommand, commandArg: commandArg, checkLaneCommand: checkLaneCommand, addLane: addLane, updateLane: updateLane, removeLane: removeLane,
-      parseVideoId: parseVideoId, thumbUrl: thumbUrl, sanitizeQueues: sanitizeQueues, sanitizePlaystate: sanitizePlaystate, markStarted: markStarted, setHeld: setHeld, addVideo: addVideo
+      parseVideoId: parseVideoId, songVideoId: songVideoId, thumbUrl: thumbUrl, sanitizeQueues: sanitizeQueues, sanitizePlaystate: sanitizePlaystate, markStarted: markStarted, setHeld: setHeld, addVideo: addVideo,
+      // v3.2 songs
+      addSong: addSong, splitSong: splitSong, laneType: laneType
     };
   })();
   Core.CONST = Object.freeze({ MAX_TEXT: MAX_TEXT, MAX_ENTRIES_CAP: MAX_ENTRIES_CAP, MAX_LANES: MAX_LANES, DEFAULT_LANE_ID: DEFAULT_LANE_ID, SCHEMA: SCHEMA, DRAW_MAX_WINNERS: DRAW_MAX_WINNERS, DRAW_USERS_KEEP: DRAW_USERS_KEEP });

@@ -16,7 +16,7 @@
   const LOOKUP_TIMEOUT_MS = 15000;
   const NO_MSG_WARN_MS = 90000;     // subscribed but silent this long -> warn
   const README_KEY_URL = 'README.md#kick-chat-key-when-it-rotates';
-  const APP_VERSION = '3.1.0';
+  const APP_VERSION = '3.2.0';
   const YT_SETTLE_MS = 2500;        // an admin page waits this long for an overlay player to announce itself before it may play
   const YT_API_TIMEOUT_MS = 20000;  // the YouTube IFrame API script must load within this
   const KEY_FETCH_TIMEOUT_MS = 10000; // optional key worker request
@@ -452,15 +452,27 @@
   }
 
   /* =====================================================================
-   * APP
+   * APP: the page. A map of this file (details in learn.html):
+   *   Store ........ saves things in the browser (localStorage); nothing leaves your computer
+   *   createKickSource ... listens to Kick's public chat feed (read-only) and hands each message to onChat()
+   *   onChat ....... one chat message: which lane is it for? ask core.js to apply the rules (Core.addEntry)
+   *   applyCmd ..... the buttons: Done, Remove, add a lane, change a setting (also used by the OBS dock)
+   *   render* ...... draw the screens: renderAdmin (your control page), renderOverlay (the queue on stream),
+   *                  renderNowPlaying (the Now Playing card on stream)
+   * The page has "roles", chosen by the URL: normal page, ?admin=false (queue overlay), ?view=nowplaying (song card),
+   * ?view=remote (the OBS dock). All of them read the same saved queue, so when one changes it the others redraw.
+   * Rule for every render function: text from chat goes in with textContent (via el() or setTextIf()), never innerHTML.
    * ===================================================================== */
   const P = new URLSearchParams(location.search);
   const view = (P.get('view') || '').toLowerCase();
   let role = 'admin';
   if (P.has('selftest')) role = 'selftest';
   else if (view === 'remote') role = 'remote';
+  else if (view === 'nowplaying') role = 'nowplaying'; // the Now Playing card for OBS (see renderNowPlaying)
   else if (view === 'overlay' || P.get('admin') === 'false') role = 'overlay';
-  const isHost = role === 'admin' || role === 'overlay'; // hosts listen to chat and own the list
+  // Hosts listen to chat and own the list. The Now Playing page is a host too: it hears chat itself ("!song"), and it
+  // reads the same saved queue as the other pages in this browser, so it updates when you press Done in the OBS dock.
+  const isHost = role === 'admin' || role === 'overlay' || role === 'nowplaying';
   const hostId = Math.random().toString(36).slice(2, 10);
 
   const $ = function (id) { return document.getElementById(id); };
@@ -650,7 +662,7 @@
         mutate(function (s) {
           const merged = Object.assign({}, s.settings);
           ['overlayCount', 'theme', 'key', 'roomId', 'channel',
-            'keyUrl', 'modCommands', 'drawCount', 'drawExclude', 'bannerSecs', 'chatSource', 'relayUrl', 'replies', 'replyTpl', 'replyClosed'].forEach(function (k) {
+            'keyUrl', 'modCommands', 'drawCount', 'drawExclude', 'bannerSecs', 'nowCmd', 'nowSecs', 'chatSource', 'relayUrl', 'replies', 'replyTpl', 'replyClosed'].forEach(function (k) {
             if (Object.prototype.hasOwnProperty.call(patch, k)) merged[k] = patch[k];
           });
           // mod commands cannot be on while any lane command is a mod command word
@@ -715,7 +727,7 @@
     if (!want) {
       lastTargetSig = '';
       if (cur) source.disconnect();
-      if (!st.channel && !st.roomId && role === 'overlay') setNotice('conn', 'bad', 'No channel set. Add ?channel=yourname to this URL.');
+      if (!st.channel && !st.roomId && (role === 'overlay' || role === 'nowplaying')) setNotice('conn', 'bad', 'No channel set. Add ?channel=yourname to this URL.');
       refreshRelayInfo();
       return;
     }
@@ -746,6 +758,10 @@
     }
   }
 
+  /* ---------- onChat: where one chat message is handled (learn.html explains the whole flow) ----------
+   * `ev` is the normalized message from the chat source: { user, text, id, badges, ... }. Both user and text are UNTRUSTED
+   * (any viewer can type anything). We never put them in the page as HTML: every place that shows them uses textContent.
+   * Order of checks: ignore duplicates and our own replies -> "!song" card -> mod commands -> "!pos" -> a lane command. */
   function onChat(ev) {
     if (ev.id) {
       if (seenLocal.has(ev.id)) return; // same message delivered twice to this tab
@@ -754,6 +770,8 @@
     }
     // Never react to ChatQ's own replies (by message id, marker, or broadcaster + same text).
     if (selfGuard.isOwn(ev)) return;
+    // "!song": show the Now Playing card for a few seconds. Display only: it changes no list and never posts in chat.
+    if (S.settings.nowCmd && Core.matchCommand(ev.text, S.settings.nowCmd) !== null) { if (role === 'nowplaying') popNowCard(); return; }
     if (S.settings.modCommands) {
       const word = Core.parseModCommand(ev.text, defLane().command);
       if (word) { onModCommand(word, ev); return; } // a mod command is never also a join
@@ -773,9 +791,12 @@
       queueReply(Object.assign({ kind: found ? 'pos' : 'notin', user: user }, laneInfo(found || cand[0])));
       return;
     }
+    // Does the message start with one of the lane commands? (core.js decides; null = just chat, ignore it.)
     const routed = Core.routeCommand(S.settings, ev.text);
     if (!routed) return;
     const laneId = routed.lane.id;
+    // mutate() = load the saved queues, run this function, save them again and redraw. addEntry() applies the lane's rules
+    // (limits, cooldown, cleaning the text) and tells us what happened in r.
     const r = mutate(function () {
       const ln = laneById(laneId);
       return ln ? Core.addEntry(Q(laneId), ln, { user: ev.user, text: routed.rest, msgId: msgId, badges: ev.badges }, Date.now()) : null;
@@ -1014,7 +1035,7 @@
   function applyUrlSettings() {
     const pick = {};
     // (keyUrl and mod are new in v2; a v1 URL without them gives the same signature as before)
-    ['channel', 'cmd', 'text', 'max', 'room', 'key', 'keyUrl', 'mod'].forEach(function (k) { if (P.has(k)) pick[k] = P.get(k); });
+    ['channel', 'cmd', 'text', 'max', 'room', 'key', 'keyUrl', 'mod', 'sr', 'srmax', 'srcool', 'song', 'songsecs'].forEach(function (k) { if (P.has(k)) pick[k] = P.get(k); });
     const sig = Object.keys(pick).length ? JSON.stringify(pick) : '';
     if (!sig || sig === S.settings.urlSig) return;
     mutate(function (s) {
@@ -1026,6 +1047,23 @@
       if (pick.text != null) lp.textMode = pick.text !== '0' && pick.text !== 'false';
       if (pick.max != null) lp.maxEntries = pick.max;
       if (Object.keys(lp).length) { const ur = Core.updateLane(m, m.lanes[0].id, lp); if (ur.ok) m.lanes = ur.lanes; }
+      // sr / srmax / srcool: the SONG lane, same idea as cmd above. "?sr=!sr" makes sure a songs lane exists with that command
+      // (it is created if there is none); srmax = requests per viewer, srcool = cooldown in seconds. song / songsecs: the
+      // "!song" card command and how long the card stays up ("song=0" turns it off).
+      if (pick.song != null) { m.nowCmd = pick.song === '0' || pick.song === 'false' ? '' : pick.song; }
+      if (pick.songsecs != null) m.nowSecs = pick.songsecs;
+      if (pick.sr != null || pick.srmax != null || pick.srcool != null) {
+        const sp = {};
+        if (pick.srmax != null) sp.perViewer = pick.srmax;
+        if (pick.srcool != null) sp.cooldownSecs = pick.srcool;
+        const have = m.lanes.find(function (l) { return l.type === 'songs'; });
+        if (have) {
+          if (pick.sr != null && Core.normalizeCommand(pick.sr)) sp.command = pick.sr;
+          const ur = Core.updateLane(m, have.id, sp); if (ur.ok) m.lanes = ur.lanes;
+        } else if (pick.sr != null && Core.normalizeCommand(pick.sr)) {
+          const ar = Core.addLane(m, Object.assign({ name: 'Songs', command: pick.sr, type: 'songs' }, sp)); if (ar.ok) m.lanes = ar.lanes;
+        }
+      }
       if (pick.room != null) { m.roomId = pick.room; m.connected = true; }
       if (pick.key != null) m.key = pick.key;
       if (pick.keyUrl != null) m.keyUrl = pick.keyUrl; // invalid (not https://) -> '' (off)
@@ -1171,7 +1209,7 @@
     let htag = userBox.querySelector('.tag.hd');
     if (!isDone && e.held && !htag) { htag = el('span', 'tag warn hd', 'HELD'); userBox.appendChild(htag); }
     if ((isDone || !e.held) && htag) htag.remove();
-    setThumb(li, li.querySelector('.main'), window.__chatqYt ? e.vid : '', 'thumb');
+    setThumb(li, li.querySelector('.main'), window.__chatqImg ? e.vid : '', 'thumb');
     const t = li.querySelector('.text'); t.textContent = e.text; t.hidden = !e.text;
     li.querySelector('.meta').textContent = isDone ? 'done ' + Core.formatAgo(now - (e.doneAt || now)) + (e.doneAt && now - e.doneAt >= 60000 ? ' ago' : '') + (e.err != null ? ", couldn't be played here" : '')
       : 'joined ' + Core.formatAgo(now - e.joinedAt) + (now - e.joinedAt >= 60000 ? ' ago' : '') +
@@ -1186,19 +1224,30 @@
   }
 
   let ovPick = '';            // the admin's "Overlay shows" choice ('' = all lanes)
+  // The parts of an OBS URL that every ChatQ page needs to listen to chat the same way (the OBS browser is a separate browser,
+  // so it cannot read this page's settings: they travel in the URL).
+  function songsLane() { return lanes().find(function (l) { return l.type === 'songs'; }) || null; }
+  function sharedUrlParams(q) {
+    const st = S.settings;
+    const L0 = defLane();
+    if (st.channel) q.set('channel', st.channel);
+    if (st.roomId) q.set('room', st.roomId);
+    if (L0.type === 'text' && L0.command !== '!q') q.set('cmd', L0.command); // cmd / text describe the default TEXT lane
+    if (L0.type === 'text' && !L0.textMode) q.set('text', '0');
+    if (st.key) q.set('key', st.key);
+    if (st.keyUrl) q.set('keyUrl', st.keyUrl);
+    if (st.modCommands) q.set('mod', '1');
+    if (st.chatSource === 'relay' && st.relayUrl) { q.set('src', 'relay'); q.set('relay', st.relayUrl); }
+    const sl = songsLane();
+    if (sl) { q.set('sr', sl.command); q.set('srmax', String(sl.perViewer)); q.set('srcool', String(sl.cooldownSecs)); }
+    if (st.nowCmd) { q.set('song', st.nowCmd); q.set('songsecs', String(st.nowSecs)); }
+  }
   function overlayUrl() {
     const base = location.href.split(/[?#]/)[0];
     const q = new URLSearchParams();
     const st = S.settings;
     const L0 = defLane();
-    if (st.channel) q.set('channel', st.channel);
-    if (st.roomId) q.set('room', st.roomId);
-    if (L0.command !== '!q') q.set('cmd', L0.command);
-    if (!L0.textMode) q.set('text', '0');
-    if (st.key) q.set('key', st.key);
-    if (st.keyUrl) q.set('keyUrl', st.keyUrl);
-    if (st.modCommands) q.set('mod', '1');
-    if (st.chatSource === 'relay' && st.relayUrl) { q.set('src', 'relay'); q.set('relay', st.relayUrl); }
+    sharedUrlParams(q);
     const pl = laneById(ovPick);
     if (pl) q.set('lane', pl.id);
     if (lanes().some(function (l) { return l.type === 'youtube'; })) q.set('yt', '1');
@@ -1207,6 +1256,15 @@
     q.set('theme', st.theme); q.set('rows', String(st.overlayCount));
     if (!pl && L0.name !== 'Queue' && !multi()) q.set('title', L0.name);
     return base + '?' + q.toString();
+  }
+  // The Now Playing card for OBS: a second Browser Source next to (or instead of) the queue overlay.
+  function nowUrl() {
+    const q = new URLSearchParams();
+    sharedUrlParams(q);
+    const sl = songsLane() || laneById(ovPick) || defLane();
+    q.set('view', 'nowplaying'); q.set('lane', sl.id); q.set('bg', 'transparent'); q.set('theme', S.settings.theme);
+    if (lanes().some(function (l) { return l.type === 'youtube'; })) q.set('yt', '1');
+    return location.href.split(/[?#]/)[0] + '?' + q.toString();
   }
   function remoteUrl() {
     return location.href.split(/[?#]/)[0] + '?view=remote&theme=' + S.settings.theme + (lanes().some(function (l) { return l.type === 'youtube'; }) ? '&yt=1' : '');
@@ -1336,6 +1394,9 @@
   const LANE_FIELDS = {
     text: [['name', 'Name (shown on the overlay)', 'text'], ['command', 'Chat command', 'text'], ['maxEntries', 'Max people in queue', 'number'],
       ['textMode', 'Keep what viewers type (off = names only)', 'check'], ['overlay', 'Show in the all-lanes overlay', 'check'], ['open', 'Open (accepting joins)', 'check']],
+    songs: [['name', 'Name (shown on the overlay)', 'text'], ['command', 'Chat command', 'text'], ['maxEntries', 'Max songs in the queue', 'number'],
+      ['perViewer', 'Active requests per viewer', 'number'], ['cooldownSecs', 'Cooldown between one viewer\'s requests, seconds (0 = none)', 'number'],
+      ['overlay', 'Show in the all-lanes overlay', 'check'], ['open', 'Open (accepting requests)', 'check']],
     youtube: [['name', 'Name (shown on the overlay)', 'text'], ['command', 'Chat command', 'text'], ['maxEntries', 'Max videos in the queue', 'number'],
       ['perViewer', 'Videos per viewer at a time', 'number'], ['maxPlayMins', 'Max play time per video, minutes (0 = no limit)', 'number'],
       ['hold', 'Hold videos for my approval before they play', 'check'], ['playInOverlay', 'Play in the OBS overlay (audio goes through OBS)', 'check'],
@@ -1343,7 +1404,7 @@
   };
   function buildLaneEditor(l) {
     const ed = el('div', 'laneed'); ed.dataset.lane = l.id;
-    ed.appendChild(el('h4', '', l.type === 'youtube' ? 'YouTube lane' : 'Text lane'));
+    ed.appendChild(el('h4', '', l.type === 'youtube' ? 'YouTube lane' : l.type === 'songs' ? 'Song request lane' : 'Text lane'));
     const grid = el('div', 'grid');
     LANE_FIELDS[l.type].forEach(function (f) {
       const box = el('div', f[2] === 'check' ? 'field check' : 'field');
@@ -1355,6 +1416,7 @@
       grid.appendChild(box);
     });
     ed.appendChild(grid);
+    if (l.type === 'songs') ed.appendChild(el('p', 'safety', 'Viewers type ' + l.command + ' artist - title. Nothing plays by itself: you play the song and press Done. If the text is a YouTube video code it shows the thumbnail (or goes to your YouTube lane, where you can hold it for approval). You are responsible for what you play on stream (copyright).'));
     if (l.type === 'youtube') ed.appendChild(el('p', 'safety', 'Viewers send the videos; you are responsible for what plays on your stream. "Hold videos for my approval" lets you check each request first. Viewers type ' + l.command + ' and the 11-character code from the video\'s address.'));
     const del = el('button', 'btn small danger', 'Delete lane'); del.type = 'button'; del.id = 'laneDel_' + l.id; del.dataset.del = l.id;
     const err = el('span', 'err'); err.setAttribute('aria-live', 'polite');
@@ -1401,16 +1463,20 @@
     $('cmdHint').textContent = yt
       ? (lane.open ? 'Open. ' : 'Closed: new requests are ignored. ') + 'Viewers type ' + lane.command + ' and the 11-character code from the video\'s address (or paste the link). ' +
         lane.perViewer + ' per viewer, up to ' + lane.maxEntries + ' in the queue.' + (lane.hold ? ' Videos wait for your approval (' + heldN + ' waiting).' : '')
+      : lane.type === 'songs'
+        ? (lane.open ? 'Open. ' : 'Closed: new requests are ignored. ') + 'Viewers type ' + lane.command + ' artist - title. ' + lane.perViewer + ' active request' + (lane.perViewer === 1 ? '' : 's') +
+          ' per viewer, ' + (lane.cooldownSecs ? lane.cooldownSecs + ' s cooldown' : 'no cooldown') + '. Play the song, then press Done.'
       : (lane.open ? 'Open. ' : 'Closed: new joins are ignored. ') + 'Viewers type ' + lane.command +
         (lane.textMode ? ' plus anything (or just ' + lane.command + ')' : '') + ' in chat to join. One spot per viewer.';
     $('cmdShow2').textContent = lane.command;
-    $('addText').placeholder = yt ? 'Video id or link' : 'Text (optional)';
+    $('addText').placeholder = yt ? 'Video id or link' : lane.type === 'songs' ? 'artist - title' : 'Text (optional)';
+    $('emptyMsg').textContent = yt ? 'No videos queued yet.' : lane.type === 'songs' ? 'No song requests yet.' : 'No one in the queue yet.';
     renderTabs();
     renderKeyed($('list'), open, buildRow, function (li, e, i) { updateRow(li, e, i, false); }, false);
     renderKeyed($('doneList'), done, buildRow, function (li, e, i) { updateRow(li, e, i, true); }, false);
     // settings (don't clobber a field the user is typing in)
     const fields = { setRows: String(st.overlayCount), setTheme: st.theme, setRoom: st.roomId, setKey: st.key,
-      setKeyUrl: st.keyUrl, setDrawCount: String(st.drawCount), setBannerSecs: String(st.bannerSecs) };
+      setKeyUrl: st.keyUrl, setDrawCount: String(st.drawCount), setBannerSecs: String(st.bannerSecs), setNowCmd: st.nowCmd, setNowSecs: String(st.nowSecs) };
     Object.keys(fields).forEach(function (id) { const n = $(id); if (document.activeElement !== n) n.value = fields[id]; });
     $('setMod').checked = st.modCommands;
     $('setDrawExclude').checked = st.drawExclude;
@@ -1426,6 +1492,7 @@
     sel.value = ovPick;
     $('overlayUrl').value = overlayUrl();
     $('remoteUrl').value = remoteUrl();
+    $('nowUrl').value = nowUrl();
     renderLaneEditors(); renderYtPanels();
     renderDraws(); renderModlog(); renderDiag(); renderRelay();
     renderStatus(); renderNotices();
@@ -1534,7 +1601,7 @@
         li.querySelector('.text').textContent = e.text;
         li.classList.toggle('picked', q.picked === e.id);
         li.classList.toggle('now', !!(ps && ps.id === e.id));
-        setThumb(li, li.querySelector('.user'), window.__chatqYt && yt ? e.vid : '', 'othumb');
+        setThumb(li, li.querySelector('.user'), window.__chatqImg && (yt || l.type === 'songs') ? e.vid : '', 'othumb');
       }, true);
       const more = open.length - shown.length;
       n.more.hidden = more <= 0;
@@ -1560,6 +1627,79 @@
       $('ovbFp').textContent = 'seed ' + bv.rec.seed.slice(0, 8) + dot + 'list ' + bv.rec.listHash.slice(0, 8) + dot + bv.rec.size + ' entries';
       if (bv.hideAt) renderOverlay._hide = setTimeout(render, Math.max(50, bv.hideAt - Date.now() + 20));
     }
+  }
+
+  /* =====================================================================
+   * NOW PLAYING CARD (OBS Browser Source: ?view=nowplaying)
+   * Shows the first open entry of ONE lane as "now playing" and the next 3 as "up next". Nothing here is special:
+   * it reads the same saved queue as every other page, so when you press Done in the OBS dock the card moves on.
+   * Every viewer-written string goes in with textContent (via el() / setTextIf), never innerHTML.
+   * URL options: lane=<id>  pop=1 (hidden until someone types the !song command)  idle=hide (hide when the queue is empty)
+   * ===================================================================== */
+  const NEXT_UP = 3;
+  let popUntil = 0, popTimer = null;
+  function nowLane() {
+    const want = P.get('lane');
+    return (want && laneById(want)) || lanes().find(function (l) { return l.type === 'songs'; }) || lanes().find(function (l) { return l.type === 'youtube'; }) || defLane();
+  }
+  // "!song" lands here (only on the Now Playing page): show the card for nowSecs seconds, then hide again if pop=1.
+  function popNowCard() {
+    const now = Date.now();
+    if (now < popUntil - (S.settings.nowSecs * 1000 - 2000)) return; // at most one pop every 2 seconds (chat spam guard)
+    popUntil = now + S.settings.nowSecs * 1000;
+    const card = $('npCard');
+    card.classList.remove('pulse'); void card.offsetWidth; card.classList.add('pulse'); // restart the little "pop" animation
+    clearTimeout(popTimer); popTimer = setTimeout(render, S.settings.nowSecs * 1000 + 50);
+    render();
+  }
+  // The title/artist line for an entry. A video-id request has no title (we never look titles up: no API), so show the id.
+  function songLines(e) {
+    if (e.vid && e.text === e.vid) return { title: 'YouTube video ' + e.vid, artist: '' };
+    const sp = Core.splitSong(e.text);
+    return { title: sp.title || '(no title)', artist: sp.artist };
+  }
+  function buildNpRow(e) {
+    const li = el('li', 'np-row'); li.dataset.id = e.id;
+    li.appendChild(el('span', 'np-pos'));
+    const txt = el('span', 'np-rtext'); txt.appendChild(el('span', 'np-rtitle')); txt.appendChild(el('span', 'np-rby'));
+    li.appendChild(txt);
+    return li;
+  }
+  function renderNowPlaying() {
+    const l = nowLane();
+    const open = Core.openEntries(Q(l.id)).filter(function (e) { return !e.held; }); // a held (not yet approved) request is never shown
+    const cur = open[0] || null;
+    const pop = P.get('pop') === '1';
+    const popping = Date.now() < popUntil;
+    const hide = (pop && !popping) || (P.get('idle') === 'hide' && !cur);
+    const card = $('npCard');
+    card.classList.toggle('shown', !hide);
+    const ln = cur ? songLines(cur) : null;
+    setTextIf($('npTitle'), cur ? ln.title : 'Nothing queued yet');
+    setTextIf($('npArtist'), cur ? ln.artist : '');
+    $('npArtist').hidden = !cur || !ln.artist;
+    setTextIf($('npBy'), cur ? 'requested by ' + cur.user : l.open ? 'type ' + l.command + ' artist - title' : 'requests are closed');
+    // when the song changes, play the slide-in animation once
+    if ((cur ? cur.id : '') !== renderNowPlaying._cur) {
+      renderNowPlaying._cur = cur ? cur.id : '';
+      card.classList.remove('swap'); void card.offsetWidth; card.classList.add('swap');
+    }
+    const art = $('npArt');
+    const vid = cur && window.__chatqImg ? cur.vid : '';
+    const img = art.querySelector('img');
+    if (!vid && img) img.remove();
+    else if (vid && (!img || img.dataset.vid !== vid)) { if (img) img.remove(); art.appendChild(thumbNode(vid, 'np-thumb')); }
+    art.classList.toggle('has-thumb', !!vid);
+    const next = open.slice(1, 1 + NEXT_UP);
+    $('npNextHead').hidden = !next.length;
+    renderKeyed($('npNext'), next, buildNpRow, function (li, e, k) {
+      const x = songLines(e);
+      setTextIf(li.querySelector('.np-pos'), String(k + 1));
+      setTextIf(li.querySelector('.np-rtitle'), x.artist ? x.artist + ' - ' + x.title : x.title);
+      setTextIf(li.querySelector('.np-rby'), e.user);
+    }, true);
+    const bad = Object.keys(S.notices).map(function (k) { return S.notices[k]; }).filter(function (n) { return n && n.level === 'bad'; })[0];
+    $('npErr').hidden = !bad; setTextIf($('npErr'), bad ? 'ChatQ: ' + bad.text : '');
   }
 
   /* =====================================================================
@@ -1814,7 +1954,7 @@
     Promise.resolve().then(function () {
       renderQueued = false;
       applyTheme();
-      if (role === 'overlay') renderOverlay(); else if (role === 'admin' || role === 'remote') renderAdmin();
+      if (role === 'overlay') renderOverlay(); else if (role === 'nowplaying') renderNowPlaying(); else if (role === 'admin' || role === 'remote') renderAdmin();
       if (isHost) { ensurePlayers(); syncPlayers(); }
     });
   }
@@ -1865,9 +2005,9 @@
     // lanes
     $('laneAddForm').addEventListener('submit', function (e) {
       e.preventDefault();
-      const type = $('laneAddType').value === 'youtube' ? 'youtube' : 'text';
-      const name = $('laneAddName').value.trim() || (type === 'youtube' ? 'YouTube' : 'Lane');
-      const cmd = $('laneAddCmd').value.trim() || (type === 'youtube' ? '!yt' : '');
+      const type = Core.laneType($('laneAddType').value);
+      const name = $('laneAddName').value.trim() || (type === 'youtube' ? 'YouTube' : type === 'songs' ? 'Songs' : 'Lane');
+      const cmd = $('laneAddCmd').value.trim() || (type === 'youtube' ? '!yt' : type === 'songs' ? '!sr' : '');
       const err = Core.checkLaneCommand(S.settings, cmd);
       $('laneAddErr').textContent = err;
       if (err || lanes().length >= Core.MAX_LANES) { if (!err) $('laneAddErr').textContent = 'At most ' + Core.MAX_LANES + ' lanes.'; return; }
@@ -1877,7 +2017,7 @@
       if (role !== 'remote' && laneById(id)) selLane = id;
       render();
     });
-    $('laneAddType').addEventListener('change', function () { $('laneAddCmd').placeholder = $('laneAddType').value === 'youtube' ? '!yt' : '!command'; });
+    $('laneAddType').addEventListener('change', function () { $('laneAddCmd').placeholder = { youtube: '!yt', songs: '!sr' }[$('laneAddType').value] || '!command'; });
     $('laneEditors').addEventListener('change', function (e) {
       const inp = e.target.closest('input[data-f]'); const ed = e.target.closest('.laneed'); if (!inp || !ed) return;
       const patch = {}; patch[inp.dataset.f] = inp.type === 'checkbox' ? inp.checked : inp.value;
@@ -1924,6 +2064,13 @@
       act({ op: 'settings', patch: { modCommands: on } });
     });
     $('setDrawCount').addEventListener('change', function (e) { act({ op: 'settings', patch: { drawCount: e.target.value } }); });
+    $('setNowCmd').addEventListener('change', function (e) {
+      const v = e.target.value.trim();
+      if (v && Core.checkLaneCommand(Object.assign({}, S.settings, { nowCmd: '' }), v)) { $('setNowErr').textContent = Core.checkLaneCommand(Object.assign({}, S.settings, { nowCmd: '' }), v); return; }
+      $('setNowErr').textContent = '';
+      act({ op: 'settings', patch: { nowCmd: v } });
+    });
+    $('setNowSecs').addEventListener('change', function (e) { act({ op: 'settings', patch: { nowSecs: e.target.value } }); });
     $('setBannerSecs').addEventListener('change', function (e) { act({ op: 'settings', patch: { bannerSecs: e.target.value } }); });
     $('setDrawExclude').addEventListener('change', function (e) { act({ op: 'settings', patch: { drawExclude: e.target.checked } }); });
     $('drawBtn').addEventListener('click', function () { act({ op: 'draw', lane: curLane().id }); render(); });
@@ -2293,7 +2440,7 @@
       const x = window.__chatqConnectExtra || [];
       const yt = window.__chatqYt === true;
       const want = "default-src 'none'; script-src 'unsafe-inline'" + (yt ? ' https://www.youtube.com' : '') + "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (x.length ? ' ' + x.join(' ') : '') +
-        (yt ? '; frame-src https://www.youtube-nocookie.com https://www.youtube.com' : '') + '; img-src data:' + (yt ? ' https://i.ytimg.com' : '') + "; base-uri 'none'; form-action 'none'";
+        (yt ? '; frame-src https://www.youtube-nocookie.com https://www.youtube.com' : '') + '; img-src data:' + (window.__chatqImg === true ? ' https://i.ytimg.com' : '') + "; base-uri 'none'; form-action 'none'";
       const relayOk = x.slice(o.length).every(function (v) { return /^(https:\/\/|wss:\/\/|(http|ws):\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$)[^/\s;]+$/.test(v) || /^(http|ws):\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(v); });
       return eq([metas.length, metas[0] && metas[0].content, o.every(function (v) { return /^https:\/\/[^/\s;]+$/.test(v); }), relayOk], [1, want, true, true]);
     });
@@ -2410,7 +2557,10 @@
       clearTimeout(boot._st);
       boot._st = setTimeout(function () { loadAll(); render(); syncConnection(); broadcastState(); }, 30);
     });
-    if (role === 'overlay') {
+    if (role === 'nowplaying') {
+      document.documentElement.classList.add('mode-overlay'); // same "no scrollbars, fill the OBS source" rules
+      $('nowplaying').hidden = false;
+    } else if (role === 'overlay') {
       document.documentElement.classList.add('mode-overlay');
       $('overlay').hidden = false;
     } else {
@@ -2434,7 +2584,7 @@
       source = pusherSource;
       applyUrlSettings();
       applyUrlRelay();
-      if (role === 'overlay' && !S.settings.channel && !S.settings.roomId) setNotice('conn', 'bad', 'No channel set. Add ?channel=yourname to this URL.');
+      if ((role === 'overlay' || role === 'nowplaying') && !S.settings.channel && !S.settings.roomId) setNotice('conn', 'bad', 'No channel set. Add ?channel=yourname to this URL.');
       if (P.has('code') || P.has('error')) finishSignIn(); else syncConnection();
       refreshRelayInfo();
       setInterval(broadcastState, 10000);
@@ -2474,7 +2624,7 @@
   function applyUrlRelay() {
     const raw = P.get('relay');
     const origin = raw ? Core.normalizeRelayUrl(raw) : null;
-    if (role === 'overlay') {
+    if (role === 'overlay' || role === 'nowplaying') {
       if (origin || P.get('src')) {
         mutate(function (s) {
           if (origin) s.settings.relayUrl = origin;

@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.2.0 (2026-12-07) - Song requests, Now Playing card, learn page
+
+### Added
+- **Song request lane** (`!sr artist - title`, configurable in the lane settings and by URL: `sr`, `srmax`, `srcool`). Per-viewer
+  limit (default 1 active request) and a cooldown (default 30 s), both configurable. A YouTube id or link routes to the YouTube
+  lane when there is one, otherwise it stays a song with a thumbnail. `!q` is unchanged.
+- **Now Playing overlay** (`?view=nowplaying`): transparent OBS page with the current song (requester, title/artist or YouTube
+  thumbnail) and the next 3, live as the streamer presses Done. Optional `!song` command (`song`, `songsecs`, `pop=1`) pops the
+  card for a few seconds; display only, never posts in chat. Held (unapproved) requests are never shown.
+- **learn.html**: how chat flows, what each file does, three change-it-yourself exercises, fork + GitHub Pages, three AI prompts,
+  safety rules and the copyright note. Linked from the app and the README. Core code is commented for learners.
+- CSP: a songs lane (or the Now Playing page) adds only `img-src https://i.ytimg.com` (thumbnails); no script or frame hosts.
+- Tests: `app/test/songs.test.mjs`, `app/test/songs-browser.test.mjs`, `relay/test/integration/songs-e2e.test.mjs`.
+
 ## 3.1.0 (2026-11-28) - Lanes and the YouTube lane
 
 ### Added

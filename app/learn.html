@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- This page needs no JavaScript and no network, so its policy allows neither (img-src data: is only for the empty icon). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Learn how ChatQ works (and build your own)</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#0e1014;--panel:#171a21;--panel2:#1f232c;--line:#2c313c;--text:#eef1f6;--muted:#a3acbb;--accent:#53fc18;--ink:#0b1400;--accent2:#9b86ff;--warn:#ffb020;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,"Helvetica Neue",Arial,sans-serif;color-scheme:dark}
+@media (prefers-color-scheme:light){:root{--bg:#f5f6f8;--panel:#fff;--panel2:#eef0f4;--line:#d7dbe3;--text:#14171c;--muted:#515b6b;--accent:#1f9d00;--ink:#fff;--accent2:#5b3df5;--warn:#8a5200;color-scheme:light}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);line-height:1.6;font-size:1.05rem}
+main{max-width:860px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:2rem;line-height:1.2;margin:.2em 0}
+h2{font-size:1.45rem;margin:1.8em 0 .4em;padding-top:.4em;border-top:1px solid var(--line)}
+h3{font-size:1.1rem;margin:1.2em 0 .3em}
+a{color:var(--accent2)}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--accent2);outline-offset:2px}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92em}
+code{background:var(--panel2);padding:.1em .35em;border-radius:6px}
+pre{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow-x:auto;white-space:pre-wrap;word-wrap:break-word}
+.lead{font-size:1.15rem;color:var(--muted)}
+.nav{display:flex;flex-wrap:wrap;gap:8px 16px;margin:.6em 0 1em;padding:0;list-style:none}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin:14px 0}
+.warn{border-left:5px solid var(--warn)}
+.good{border-left:5px solid var(--accent)}
+.flow{display:flex;flex-direction:column;gap:0;margin:16px 0;padding:0;list-style:none;counter-reset:s}
+.flow li{counter-increment:s;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px 10px 52px;position:relative}
+.flow li::before{content:counter(s);position:absolute;left:12px;top:10px;width:28px;height:28px;border-radius:50%;background:var(--accent);color:var(--ink);font-weight:800;text-align:center;line-height:28px}
+.flow li+li{margin-top:22px}
+.flow li+li::after{content:"\2193";position:absolute;left:19px;top:-26px;color:var(--muted);font-size:1.2rem}
+.flow b{display:block}
+table{border-collapse:collapse;width:100%;margin:10px 0}
+th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--panel2)}
+td:first-child{white-space:nowrap}
+.exercise,.prompt-box{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:6px 16px 12px;margin:16px 0}
+.exercise h3,.prompt-box h3{margin-top:.6em}
+.tag{display:inline-block;font-size:.75rem;font-weight:800;letter-spacing:.08em;padding:.1em .6em;border-radius:999px;background:var(--accent);color:var(--ink);vertical-align:middle}
+.prompt{border-left:5px solid var(--accent2)}
+ol.steps li,ul li{margin:.25em 0}
+footer{margin-top:2.5em;color:var(--muted);font-size:.9rem}
+</style>
+</head>
+<body>
+<main id="top">
+<p><a href="index.html">&larr; Back to ChatQ</a></p>
+<h1>Learn how ChatQ works, then build your own</h1>
+<p class="lead">ChatQ is a free chat queue for Kick streamers. It is small on purpose: one web page, a few plain files, no account, no server and no paid service. You can read all of it in an afternoon, change it, and run your own copy for free. This page is the guided tour. It is part of the Home Office Studios way of doing things: <b>show people how it works so they can make their own.</b></p>
+<ul class="nav">
+  <li><a href="#flow">1. How chat flows</a></li>
+  <li><a href="#files">2. What each file does</a></li>
+  <li><a href="#exercises">3. Change it yourself</a></li>
+  <li><a href="#fork">4. Fork it, get a free link</a></li>
+  <li><a href="#ai">5. AI prompts that work</a></li>
+  <li><a href="#rules">6. Safety rules</a></li>
+</ul>
+
+<h2 id="flow">1. How chat flows</h2>
+<p>Someone types <code>!sr Queen - Bohemian Rhapsody</code> in your Kick chat. A moment later the song is on your queue page and on your stream. Here is the whole trip, one step at a time:</p>
+<ol class="flow">
+  <li><b>The public Pusher feed</b>Kick's own website shows chat live by listening to a public "chat feed" (a WebSocket from a service called Pusher). Anyone's browser can listen to the same feed, read-only. ChatQ listens to it too. It only listens: in this mode it can never post in your chat, and no login is involved.</li>
+  <li><b>The page</b>Each chat message arrives in <code>app.js</code> as a small packet: who sent it and what they typed. The page asks <code>core.js</code> one question: "does this start with one of my lane commands?" (<code>!q</code>, <code>!sr</code>, <code>!yt</code>...). If not, the message is ignored.</li>
+  <li><b>The queue</b>If it matches, <code>core.js</code> applies the rules for that lane: is it open, is there room, has this person asked too recently, is the text usable. If everything passes, the request is added to the lane's list, and the list is saved in your browser (<code>localStorage</code>). Nothing is sent to any server.</li>
+  <li><b>The overlay</b>OBS shows the queue through a "Browser Source", which is just a small web browser inside OBS pointing at a ChatQ page (<code>?admin=false</code> for the list, <code>?view=nowplaying</code> for the Now Playing card). Those pages read the same saved queue and redraw themselves the moment it changes. When you press <b>Done</b> in your OBS dock, the next song moves up on stream.</li>
+</ol>
+<div class="box good"><b>Why this is a good way to learn.</b> Every step is a plain function you can read: the feed hands over text, <code>routeCommand()</code> decides the lane, <code>addEntry()</code> applies the rules, the render functions draw the result. There is no hidden machinery.</div>
+
+<h2 id="files">2. What each file does</h2>
+<p>Everything lives in the <code>app/</code> folder. You edit the files in <code>app/src/</code>; a tiny script (<code>build.mjs</code>) stitches them into the single <code>index.html</code> that you actually open.</p>
+<table>
+<tr><th>File</th><th>What it does (in plain English)</th></tr>
+<tr><td><code>src/core.js</code></td><td>The rules. Pure functions with no screen and no network: what counts as a command, how lanes work, how a song request is accepted or refused, the per-viewer limit and the cooldown, cleaning text. Start reading here. It is the best-commented file.</td></tr>
+<tr><td><code>src/app.js</code></td><td>The page itself. Listens to chat (the Pusher feed), calls the rules in <code>core.js</code>, saves the queue, draws the screens (your control page, the queue overlay and the Now Playing card), and handles buttons.</td></tr>
+<tr><td><code>src/index.template.html</code></td><td>The look and the skeleton: the HTML, all the CSS (colors, sizes, animations), and the tiny security bootstrap that writes the page's content security policy.</td></tr>
+<tr><td><code>src/youtube.js</code></td><td>The play-queue state machine for the YouTube lane: which video plays next, what happens on error. Only matters if you use a YouTube lane.</td></tr>
+<tr><td><code>src/replies.js</code></td><td>Optional "Reply in chat" messages (only with Kick sign-in, off by default).</td></tr>
+<tr><td><code>src/kick-relay-client.js</code></td><td>Optional "Sign in with Kick". You can ignore this file completely at first.</td></tr>
+<tr><td><code>build.mjs</code></td><td>The stitcher. <code>node app/build.mjs</code> copies the source files into <code>app/index.html</code>.</td></tr>
+<tr><td><code>index.html</code></td><td>The finished page: this is the one file you host. It is generated, so edit <code>src/</code>, not this.</td></tr>
+<tr><td><code>learn.html</code></td><td>This page.</td></tr>
+<tr><td><code>test/</code></td><td>Automatic checks. Run them after every change so you know you did not break anything (see the exercises).</td></tr>
+</table>
+
+<h2 id="exercises">3. Change it yourself: three small exercises</h2>
+<p>You need a free copy of the code (see <a href="#fork">section 4</a>), a text editor, and <a href="https://nodejs.org">Node.js</a> (free) to run the stitcher and the checks. Do them in order; each one is about ten minutes.</p>
+
+<div class="exercise">
+<h3><span class="tag">1</span> Rename the command (<code>!sr</code> to <code>!play</code>)</h3>
+<p><b>No code:</b> open ChatQ, open <i>Lanes</i>, find your Song request lane, and change <i>Chat command</i> to <code>!play</code>. Done. In OBS, copy the new URLs.</p>
+<p><b>In the code:</b> the default for a new song lane is set in one place.</p>
+<ol class="steps">
+  <li>Open <code>app/src/core.js</code> and search for <code>function typeDefaults</code>.</li>
+  <li>Find the line that says <code>command: '!sr'</code> and change it to <code>command: '!play'</code>.</li>
+  <li>In <code>app/src/app.js</code>, search for <code>laneAddCmd</code>. The two lines that mention <code>'!sr'</code> (the default and the grey hint text in the add-lane form) become <code>'!play'</code> too.</li>
+  <li>Run <code>node app/build.mjs</code>, open <code>app/index.html</code>, add a Song request lane, and type <code>!play</code> in a test chat.</li>
+</ol>
+<p><b>What you learned:</b> a chat command is just text that <code>matchCommand()</code> compares against. Nothing else knows the word <code>!sr</code>.</p>
+</div>
+
+<div class="exercise">
+<h3><span class="tag">2</span> Recolor the Now Playing overlay</h3>
+<ol class="steps">
+  <li>Open <code>app/src/index.template.html</code> and search for <code>.nowplaying{</code>.</li>
+  <li>The first line holds four colors: <code>--np-accent</code> (the green), <code>--np-bg</code> (the card background), <code>--np-text</code> and <code>--np-muted</code>. Change <code>#53fc18</code> to <code>#ff4fa3</code> for hot pink.</li>
+  <li>Run <code>node app/build.mjs</code>, then open <code>app/index.html?view=nowplaying&amp;sr=!sr&amp;test=1</code> in a browser. The label and numbers are now pink.</li>
+  <li>Stretch goal: change <code>border-radius:1em</code> on <code>.np-card</code> to <code>0</code> for sharp corners.</li>
+</ol>
+<p>No Node yet? You can edit the same line directly in <code>app/index.html</code> to see the change; it will be overwritten the next time you run the stitcher.</p>
+<p><b>What you learned:</b> the whole look of the card is CSS, and a "variable" like <code>--np-accent</code> lets you change a color in one place.</p>
+</div>
+
+<div class="exercise">
+<h3><span class="tag">3</span> Add a new lane</h3>
+<p><b>No code (a normal queue):</b> in <i>Lanes</i>, add a lane of type <i>Text queue</i> named <code>Games</code> with the command <code>!game</code>. Viewers can now type <code>!game Halo</code> and it queues separately from songs. Every lane has its own limits, tab and overlay row.</p>
+<p><b>In code (a brand new lane type, for example <code>raffle</code>):</b></p>
+<ol class="steps">
+  <li><code>core.js</code>, function <code>laneType()</code>: make it return <code>'raffle'</code> when given <code>'raffle'</code>.</li>
+  <li><code>core.js</code>, function <code>typeDefaults()</code>: add a line returning <code>{ name: 'Raffle', command: '!raffle', type: 'raffle' }</code>.</li>
+  <li><code>core.js</code>, function <code>addEntry()</code>: a lane type with no special case behaves like a normal text lane. To give it its own rules, copy <code>addSong()</code>, rename it, and add one <code>if (settings.type === 'raffle') ...</code> line next to the others.</li>
+  <li><code>app.js</code>, the table <code>LANE_FIELDS</code>: copy the <code>songs</code> entry and name it <code>raffle</code> (this decides which settings boxes show up).</li>
+  <li><code>index.template.html</code>: add <code>&lt;option value="raffle"&gt;Raffle&lt;/option&gt;</code> to the <code>laneAddType</code> drop-down.</li>
+  <li>Run <code>node app/build.mjs</code>, add a Raffle lane, test it, then run the checks.</li>
+</ol>
+<p><b>What you learned:</b> a "lane type" is a name plus a few rules. The checks will tell you if you broke anything: from the <code>relay</code> folder run <code>npm ci</code> once, then <code>npm test</code>.</p>
+</div>
+
+<h2 id="fork">4. Fork it and get a free GitHub Pages link</h2>
+<p>A "fork" is your own copy of someone's project. A "Pages" link is a free web address GitHub gives your copy, so you can paste it straight into OBS. Everything below is free.</p>
+<ol class="steps">
+  <li>Make a free account at github.com and open the ChatQ repository page.</li>
+  <li>Click <b>Fork</b> (top right), then <b>Create fork</b>. You now own a copy.</li>
+  <li>Pages can only serve the top folder or a folder named <code>docs</code>, and ChatQ's page is in <code>app/</code>. So in your fork: click <b>Add file</b>, <b>Create new file</b>, type <code>docs/index.html</code>, paste the contents of <code>app/index.html</code>, and commit. Do the same for <code>docs/learn.html</code> with the contents of <code>app/learn.html</code>. (If you use Git on your computer, <code>mkdir docs &amp;&amp; cp app/index.html app/learn.html docs/</code> does the same.)</li>
+  <li>Go to <b>Settings</b>, then <b>Pages</b>. Under <i>Build and deployment</i> pick <i>Deploy from a branch</i>, branch <code>main</code>, folder <code>/docs</code>, and press <b>Save</b>. (On a free GitHub account the repository must be public.)</li>
+  <li>Wait about a minute. Your link is <code>https://YOURNAME.github.io/REPONAME/</code>. Open it, type your Kick channel name, press Connect.</li>
+  <li>Every time you change the code, run <code>node app/build.mjs</code>, copy the new <code>app/index.html</code> into <code>docs/</code>, and commit. Pages updates by itself.</li>
+</ol>
+<div class="box"><b>Your own copy is yours.</b> Nobody can change it under you, nothing in it phones home, and the page ships with no API keys. Kick's public chat key is not a secret, but Kick changes it sometimes: the README explains how to paste the current one in.</div>
+
+<h2 id="ai">5. Three AI prompts that work on these files</h2>
+<p>An AI assistant is a good tutor for a codebase this size. These prompts work because they name the file, set the rules, and ask for a small step. Paste the file (or attach it) after the prompt. Always run the checks yourself afterwards; the AI is a draft, you are the editor.</p>
+
+<div class="prompt-box">
+<h3><span class="tag">A</span> Explain it to me</h3>
+<pre class="prompt">I am a beginner. Below is app/src/core.js from ChatQ, a free Kick chat queue.
+Explain the function addSong() line by line in plain English, as if I have never
+programmed. Then explain how a chat message like "!sr Queen - Bohemian Rhapsody"
+travels through routeCommand() and addEntry() to end up in the queue. Use short
+sentences and one small example per idea. Do not change any code.</pre>
+</div>
+
+<div class="prompt-box">
+<h3><span class="tag">B</span> Make one small change, safely</h3>
+<pre class="prompt">Here are app/src/core.js and app/test/songs.test.mjs from ChatQ.
+Change addSong() so a viewer cannot request the same song twice in a row
+(compare their new text to their previous request, ignoring upper/lower case).
+Rules: change as little as possible, keep every existing behavior, do not add any
+dependency or any paid or API-key service, and add one test in the same style as
+the existing tests in songs.test.mjs. Show me a diff and explain each change.</pre>
+</div>
+
+<div class="prompt-box">
+<h3><span class="tag">C</span> Check my work for security problems</h3>
+<pre class="prompt">Here is my changed app/src/app.js from ChatQ. Everything a viewer types in
+chat (usernames and message text) is untrusted. Review ONLY for security:
+1. Find every place viewer text reaches the page. Each one must use textContent
+   or el(tag, class, text); flag any innerHTML, outerHTML, insertAdjacentHTML,
+   document.write, eval, new Function, setAttribute("on...") or a URL built from
+   chat text.
+2. Check I did not add a network host: the page's content security policy must
+   stay the same.
+3. Write three hostile chat messages I can use to test it (for example an img
+   tag with onerror) and tell me what I should see on screen.
+Reply with a list of problems and the exact line for each, or say "none found".</pre>
+</div>
+
+<h2 id="rules">6. Safety rules (please keep them when you remix)</h2>
+<ul>
+  <li><b>Chat is untrusted.</b> Any viewer can type anything, including something that looks like code. ChatQ only ever puts chat text on the page with <code>textContent</code> (plain text), never as HTML. Keep it that way.</li>
+  <li><b>The streamer approves before anything plays.</b> ChatQ never plays a song or video by itself. A song request is only a line in a list until you play it. A YouTube lane can hold every video for your approval first.</li>
+  <li><b>No paid or metered keys.</b> ChatQ uses no YouTube Data API, no search, and no title lookup: a video request is just the 11-character video code and the thumbnail YouTube serves from that code. Please do not add anything that needs someone's API key; services like that eventually ask for money.</li>
+  <li><b>Keep the strict content security policy.</b> The page may only talk to Kick's chat feed (and, only for videos, YouTube's thumbnail and player hosts). If you add a new host, you are choosing to trust it.</li>
+</ul>
+<div class="box warn"><b>Copyright note.</b> Playing other people's music or videos on a live stream can break copyright rules, and the risk falls on <b>you, the streamer</b>, not on ChatQ or the viewer who asked. Platforms can mute, strike or ban for it. Some YouTube videos also block embedding and will not play inside ChatQ. Only play what you have the right to play, and use the approval switch.</div>
+
+<footer>ChatQ is free and open source (MIT license). Made at Home Office Studios so more streamers can build their own tools. <a href="#top">Back to top</a> &middot; <a href="index.html">Open ChatQ</a></footer>
+</main>
+</body>
+</html>
