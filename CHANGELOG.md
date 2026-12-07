@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Approval is mandatory.** YouTube lanes no longer autoplay viewer requests: every chat request is held until the streamer approves it, the player only plays approved entries (a stored `hold:false` is ignored), and held requests are not drawn on the stream overlay.
+- Per-viewer limits now use a normalized name (NFKC, case fold, invisible characters removed, look-alike letters mapped), so Unicode name variants no longer bypass them.
+
 ## 3.2.0 (2026-12-07) - Song requests, Now Playing card, learn page
 
 ### Added

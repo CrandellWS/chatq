@@ -181,11 +181,11 @@ Reply with a list of problems and the exact line for each, or say "none found".<
 <h2 id="rules">6. Safety rules (please keep them when you remix)</h2>
 <ul>
   <li><b>Chat is untrusted.</b> Any viewer can type anything, including something that looks like code. ChatQ only ever puts chat text on the page with <code>textContent</code> (plain text), never as HTML. Keep it that way.</li>
-  <li><b>The streamer approves before anything plays.</b> ChatQ never plays a song or video by itself. A song request is only a line in a list until you play it. A YouTube lane can hold every video for your approval first.</li>
+  <li><b>The streamer approves before anything plays.</b> ChatQ never plays a song or video unless you approve it. A song request is only a line in a list until you play it. Every YouTube-lane request waits for your Approve button, and until then it is not shown on the stream overlay either; there is no setting that skips this.</li>
   <li><b>No paid or metered keys.</b> ChatQ uses no YouTube Data API, no search, and no title lookup: a video request is just the 11-character video code and the thumbnail YouTube serves from that code. Please do not add anything that needs someone's API key; services like that eventually ask for money.</li>
   <li><b>Keep the strict content security policy.</b> The page may only talk to Kick's chat feed (and, only for videos, YouTube's thumbnail and player hosts). If you add a new host, you are choosing to trust it.</li>
 </ul>
-<div class="box warn"><b>Copyright note.</b> Playing other people's music or videos on a live stream can break copyright rules, and the risk falls on <b>you, the streamer</b>, not on ChatQ or the viewer who asked. Platforms can mute, strike or ban for it. Some YouTube videos also block embedding and will not play inside ChatQ. Only play what you have the right to play, and use the approval switch.</div>
+<div class="box warn"><b>Copyright note.</b> Playing other people's music or videos on a live stream can break copyright rules, and the risk falls on <b>you, the streamer</b>, not on ChatQ or the viewer who asked. Platforms can mute, strike or ban for it. Some YouTube videos also block embedding and will not play inside ChatQ. Only play what you have the right to play, and approve only those.</div>
 
 <footer>ChatQ is free and open source (MIT license). Made at Home Office Studios so more streamers can build their own tools. <a href="#top">Back to top</a> &middot; <a href="index.html">Open ChatQ</a></footer>
 </main>

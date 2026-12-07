@@ -647,7 +647,7 @@
         const c = YTM.cleanRemoteCommand(cmd);
         if (!c || !laneById(c.lane)) break;
         if (c.a === 'approve') { mutate(function () { Core.setHeld(Q(c.lane), c.id, false); }); break; }
-        if (c.a === 'approveAll') { mutate(function () { Q(c.lane).entries.forEach(function (e) { if (e.status === 'open') e.held = false; }); }); break; }
+        if (c.a === 'approveAll') { mutate(function () { Q(c.lane).entries.forEach(function (e) { if (e.status === 'open') { e.held = false; e.approved = true; } }); }); break; }
         const ctl = ctrls[c.lane];
         if (!ctl) break; // this page does not host that player (the page that does will act on the same message)
         if (c.a === 'skip') ctl.skip();
@@ -787,7 +787,7 @@
       const arg = Core.commandArg(ev.text);
       const named = arg ? Core.findLane(S.settings, arg) : null;
       const cand = named ? [named] : lanes();
-      const found = cand.find(function (l) { return Core.openEntries(Q(l.id)).some(function (e) { return e.user.toLowerCase() === user.toLowerCase(); }); });
+      const found = cand.find(function (l) { return Core.openEntries(Q(l.id)).some(function (e) { return Core.nameKey(e.user) === Core.nameKey(user); }); });
       queueReply(Object.assign({ kind: found ? 'pos' : 'notin', user: user }, laneInfo(found || cand[0])));
       return;
     }
@@ -821,8 +821,8 @@
     resolve: function (item) {
       loadAll();
       const open = Core.openEntries(Q(item.lane && laneById(item.lane) ? item.lane : defLane().id));
-      const key = String(item.user || '').toLowerCase();
-      const i = open.findIndex(function (e) { return e.user.toLowerCase() === key; });
+      const key = Core.nameKey(item.user || '');
+      const i = open.findIndex(function (e) { return Core.nameKey(e.user) === key; });
       return i < 0 ? null : { pos: i + 1, count: open.length };
     },
     templates: function () { return S.settings.replyTpl || R.DEFAULT_TEMPLATES; },
@@ -1399,7 +1399,7 @@
       ['overlay', 'Show in the all-lanes overlay', 'check'], ['open', 'Open (accepting requests)', 'check']],
     youtube: [['name', 'Name (shown on the overlay)', 'text'], ['command', 'Chat command', 'text'], ['maxEntries', 'Max videos in the queue', 'number'],
       ['perViewer', 'Videos per viewer at a time', 'number'], ['maxPlayMins', 'Max play time per video, minutes (0 = no limit)', 'number'],
-      ['hold', 'Hold videos for my approval before they play', 'check'], ['playInOverlay', 'Play in the OBS overlay (audio goes through OBS)', 'check'],
+      ['playInOverlay', 'Play in the OBS overlay (audio goes through OBS)', 'check'],
       ['overlay', 'Show in the all-lanes overlay', 'check'], ['open', 'Open (accepting requests)', 'check']]
   };
   function buildLaneEditor(l) {
@@ -1417,7 +1417,7 @@
     });
     ed.appendChild(grid);
     if (l.type === 'songs') ed.appendChild(el('p', 'safety', 'Viewers type ' + l.command + ' artist - title. Nothing plays by itself: you play the song and press Done. If the text is a YouTube video code it shows the thumbnail (or goes to your YouTube lane, where you can hold it for approval). You are responsible for what you play on stream (copyright).'));
-    if (l.type === 'youtube') ed.appendChild(el('p', 'safety', 'Viewers send the videos; you are responsible for what plays on your stream. "Hold videos for my approval" lets you check each request first. Viewers type ' + l.command + ' and the 11-character code from the video\'s address.'));
+    if (l.type === 'youtube') ed.appendChild(el('p', 'safety', 'Viewers send the videos; you are responsible for what plays on your stream. Every request waits for your Approve (or Approve all) before it plays or appears on stream. Viewers type ' + l.command + ' and the 11-character code from the video\'s address.'));
     const del = el('button', 'btn small danger', 'Delete lane'); del.type = 'button'; del.id = 'laneDel_' + l.id; del.dataset.del = l.id;
     const err = el('span', 'err'); err.setAttribute('aria-live', 'polite');
     const tb = el('div', 'toolbar'); tb.style.marginTop = '8px'; tb.appendChild(del); tb.appendChild(err);
@@ -1462,7 +1462,7 @@
     const heldN = open.filter(function (e) { return e.held; }).length;
     $('cmdHint').textContent = yt
       ? (lane.open ? 'Open. ' : 'Closed: new requests are ignored. ') + 'Viewers type ' + lane.command + ' and the 11-character code from the video\'s address (or paste the link). ' +
-        lane.perViewer + ' per viewer, up to ' + lane.maxEntries + ' in the queue.' + (lane.hold ? ' Videos wait for your approval (' + heldN + ' waiting).' : '')
+        lane.perViewer + ' per viewer, up to ' + lane.maxEntries + ' in the queue.' + ' Every video waits for your approval before it plays or shows on stream (' + heldN + ' waiting).'
       : lane.type === 'songs'
         ? (lane.open ? 'Open. ' : 'Closed: new requests are ignored. ') + 'Viewers type ' + lane.command + ' artist - title. ' + lane.perViewer + ' active request' + (lane.perViewer === 1 ? '' : 's') +
           ' per viewer, ' + (lane.cooldownSecs ? lane.cooldownSecs + ' s cooldown' : 'no cooldown') + '. Play the song, then press Done.'
@@ -1577,7 +1577,8 @@
       if (box.children[i] !== n.sec) box.insertBefore(n.sec, box.children[i] || null);
       const q = Q(l.id);
       const yt = l.type === 'youtube';
-      const open = Core.openEntries(q);
+      // held / unapproved requests are never drawn on the stream overlay (the admin dock still lists them)
+      const open = Core.openEntries(q).filter(function (e) { return Core.isPublic(e, l.type); });
       const shown = open.slice(0, rows);
       const ps = yt ? playerStatus(l.id) : null;
       const hosting = yt && !!ctrls[l.id];
@@ -1667,7 +1668,7 @@
   }
   function renderNowPlaying() {
     const l = nowLane();
-    const open = Core.openEntries(Q(l.id)).filter(function (e) { return !e.held; }); // a held (not yet approved) request is never shown
+    const open = Core.openEntries(Q(l.id)).filter(function (e) { return Core.isPublic(e, l.type); }); // a held (not yet approved) request is never shown
     const cur = open[0] || null;
     const pop = P.get('pop') === '1';
     const popping = Date.now() < popUntil;
@@ -2512,9 +2513,10 @@
       const lane = Core.sanitizeLane(YL('v', '!yt')); const q = Core.sanitizeQueue(null); const calls = []; let clk = 1000;
       const ctl = window.ChatQYouTube.createPlayQueue({ player: { load: function (v) { calls.push('load:' + v); }, play: function () { calls.push('play'); }, pause: function () { calls.push('pause'); }, stop: function () { calls.push('stop'); }, time: function () { return 0; }, setVolume: function () {} },
         lane: function () { return lane; }, open: function () { return Core.openEntries(q); }, now: function () { return clk; }, markDone: function (id, err) { Core.markDone(q, id, clk, err); }, remove: function (id) { Core.removeEntry(q, id); }, markStarted: function (id) { Core.markStarted(q, id); }, persist: function () {}, autoplay: true });
-      ['aaaaaaaaaaa', 'bbbbbbbbbbb', 'ccccccccccc'].forEach(function (v, i) { Core.addEntry(q, lane, { user: 'u' + i, text: v }, 1); });
+      ['aaaaaaaaaaa', 'bbbbbbbbbbb', 'ccccccccccc'].forEach(function (v, i) { const r = Core.addEntry(q, lane, { user: 'u' + i, text: v }, 1); Core.setHeld(q, r.entry.id, false); }); // the streamer approved these
       ctl.sync(); ctl.onPlayerState(1);
       for (let i = 0; i < 50; i++) { Core.addEntry(q, lane, { user: 'x' + i, text: 'ddddddddddd' }, 2); ctl.sync(); }
+      Core.setHeld(q, q.entries[3].id, false); // approve the first of them
       const quiet = calls.length === 1;
       ctl.onPlayerState(0); ctl.onPlayerState(1); ctl.skip(); ctl.onPlayerState(1); ctl.onPlayerError(101); clk += 3000; ctl.tick();
       return eq([quiet, calls.slice(0, 4), Core.doneEntries(q).map(function (e) { return e.vid; }).slice(0, 3), Core.doneEntries(q)[2].err], [true, ['load:aaaaaaaaaaa', 'load:bbbbbbbbbbb', 'load:ccccccccccc', 'load:ddddddddddd'], ['aaaaaaaaaaa', 'bbbbbbbbbbb', 'ccccccccccc'], 101]);

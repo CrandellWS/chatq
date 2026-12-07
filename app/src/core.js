@@ -92,7 +92,27 @@
       if (cps.length > max) t = cps.slice(0, Math.max(1, max - 1)).join('').trimEnd() + ELLIPSIS;
       return t;
     }
-    function cleanUser(u) { return cleanText(u, 40) || '(unknown)'; }
+    // Invisible / formatting characters that make two different strings look like the same name (zero-width joiners, soft
+    // hyphen, word joiner, Hangul fillers, variation selectors, combining grapheme joiner, Mongolian vowel separator, tag chars).
+    const INVISIBLE_RE = /[\p{Cf}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180E\u3164\uFE00-\uFE0F\uFFA0]|\uDB40[\uDC00-\uDFFF]/gu;
+    function cleanUser(u) { return cleanText(String(u == null ? '' : u).replace(INVISIBLE_RE, ''), 40) || '(unknown)'; }
+    // A few Cyrillic / Greek letters that look like Latin ones. Not a full confusables table: it covers the cheap tricks.
+    const CONFUSABLE = { '\u0430': 'a', '\u0435': 'e', '\u043E': 'o', '\u0440': 'p', '\u0441': 'c', '\u0445': 'x', '\u0443': 'y', '\u0456': 'i', '\u0458': 'j',
+      '\u0455': 's', '\u04CF': 'l', '\u0501': 'd', '\u051B': 'q', '\u051D': 'w', '\u03BF': 'o', '\u03B1': 'a', '\u03BD': 'v', '\u03C1': 'p', '\u03B9': 'i',
+      '\u03BA': 'k', '\u03C5': 'u', '\u0131': 'i', '\u0269': 'i', '\u0261': 'g', '\u2113': 'l' };
+    // The identity used for per-viewer limits and "already in the queue": NFKC, case fold, invisible characters removed,
+    // accents dropped, look-alike letters mapped. Display names are never changed by this.
+    function nameKey(u) {
+      let t = String(u == null ? '' : u).normalize('NFKC').replace(INVISIBLE_RE, '');
+      t = t.toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '').replace(INVISIBLE_RE, '');
+      t = Array.from(t).map(function (c) { return CONFUSABLE[c] || c; }).join('');
+      return t.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    }
+    // Approval: a chat video plays ONLY if the streamer approved it (button, "approve all", or adding it by hand).
+    // This does not read any lane setting, so a stored settings file cannot turn it off.
+    function isApproved(e) { return !!e && e.approved === true && e.held !== true; }
+    // May this entry appear on the stream overlay / Now Playing card? Unapproved video requests may not.
+    function isPublic(e, laneType) { return laneType === 'youtube' ? isApproved(e) : !(e && e.held); }
 
     function normalizeSlug(input) {
       let s = String(input == null ? '' : input).trim().toLowerCase();
@@ -148,7 +168,7 @@
     function validId(id) { return typeof id === 'string' && /^[a-z0-9_-]{1,24}$/.test(id) && id !== '__proto__' && id !== 'constructor' && id !== 'prototype'; }
     function defaultLane(over) {
       return Object.assign({ id: DEFAULT_LANE_ID, name: 'Queue', command: '!q', type: 'text', open: true, maxEntries: MAX_ENTRIES_CAP,
-        textMode: true, overlay: true, perViewer: 1, hold: false, maxPlayMins: 0, playInOverlay: false, volume: 100, cooldownSecs: 30 }, over || {});
+        textMode: true, overlay: true, perViewer: 1, hold: true, maxPlayMins: 0, playInOverlay: false, volume: 100, cooldownSecs: 30 }, over || {});
     }
     function typeDefaults(type) {
       if (type === 'youtube') return { name: 'YouTube', command: '!yt', type: 'youtube', maxEntries: 50, textMode: false };
@@ -170,7 +190,7 @@
         overlay: typeof raw.overlay === 'boolean' ? raw.overlay : true,
         perViewer: type === 'youtube' || type === 'songs' ? clampInt(raw.perViewer, 1, 10, 1) : 1,
         cooldownSecs: type === 'songs' ? clampInt(raw.cooldownSecs, 0, 3600, 30) : 30,
-        hold: type === 'youtube' && raw.hold === true,
+        hold: type === 'youtube', // approval is mandatory for anything playable; the stored value is ignored
         maxPlayMins: type === 'youtube' ? clampInt(raw.maxPlayMins, 0, 600, 0) : 0,
         volume: type === 'youtube' ? clampInt(raw.volume, 0, 100, 100) : 100,
         playInOverlay: type === 'youtube' && raw.playInOverlay === true
@@ -370,7 +390,7 @@
         doneAt: status === 'done' && Number.isFinite(e.doneAt) ? e.doneAt : null,
         src: src, badges: sanitizeBadges(e.badges),
         // new in v3: YouTube lane entries
-        vid: typeof e.vid === 'string' && VID_RE.test(e.vid) ? e.vid : '', held: e.held === true, started: e.started === true
+        vid: typeof e.vid === 'string' && VID_RE.test(e.vid) ? e.vid : '', held: e.held === true, approved: e.approved === true, started: e.started === true
       };
       if (Number.isFinite(e.err)) out.err = e.err;
       return out;
@@ -430,10 +450,10 @@
       if (settings.type === 'youtube') return addVideo(q, settings, input, now);
       if (settings.type === 'songs') return addSong(q, settings, input, now);
       const user = cleanUser(input.user);
-      const key = user.toLowerCase();
+      const key = nameKey(user);
       const text = settings.textMode ? cleanText(input.text, MAX_TEXT) : '';
       const badges = input.manual ? [] : sanitizeBadges(input.badges);
-      const existing = q.entries.find(function (e) { return e.status === 'open' && e.user.toLowerCase() === key; });
+      const existing = q.entries.find(function (e) { return e.status === 'open' && nameKey(e.user) === key; });
       if (existing) {
         // Same viewer again: keep their place. New text replaces old; a bare command keeps the old text.
         if (!input.manual && input.badges) existing.badges = badges;
@@ -457,23 +477,24 @@
       const vid = parseVideoId(input.text);
       if (!vid) return { ok: false, reason: 'invalid' };
       const user = cleanUser(input.user);
-      const key = user.toLowerCase();
+      const key = nameKey(user);
       const cap = clampInt(lane.perViewer, 1, 10, 1);
-      const mine = q.entries.filter(function (e) { return e.status === 'open' && e.user.toLowerCase() === key; });
-      const held = !!lane.hold && !input.manual;
+      const mine = q.entries.filter(function (e) { return e.status === 'open' && nameKey(e.user) === key; });
+      const approved = !!input.manual; // only the streamer's own add is pre-approved
+      const held = !approved;
       const same = mine.find(function (e) { return e.vid === vid; });
       if (same) return { ok: true, action: 'unchanged', entry: same };
       if (mine.length >= cap) {
         const repl = cap === 1 ? mine.find(function (e) { return !e.started; }) : null;
         if (!repl) return { ok: false, reason: 'viewer_cap' };
-        repl.vid = vid; repl.text = vid; repl.held = held;
+        repl.vid = vid; repl.text = vid; repl.held = held; repl.approved = approved;
         return { ok: true, action: 'updated', entry: repl };
       }
       if (openEntries(q).length >= Math.min(lane.maxEntries, MAX_ENTRIES_CAP)) return { ok: false, reason: 'full' };
       let id = input.id || (input.msgId ? 'm_' + input.msgId : genId());
       if (q.entries.some(function (e) { return e.id === id; })) id = genId();
       const entry = { id: id.slice(0, 80), user: user, text: vid, joinedAt: now, status: 'open', doneAt: null,
-        src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: vid, held: held, started: false };
+        src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: vid, held: held, approved: approved, started: false };
       q.entries.push(entry);
       return { ok: true, action: 'added', entry: entry };
     }
@@ -493,10 +514,10 @@
       const text = vid ? vid : cleanText(input.text, MAX_TEXT);
       if (!text) return { ok: false, reason: 'invalid' };
       const user = cleanUser(input.user);
-      const key = user.toLowerCase();
+      const key = nameKey(user);
       if (!input.manual) {
         const cap = clampInt(lane.perViewer, 1, 10, 1);
-        const mine = q.entries.filter(function (e) { return e.user.toLowerCase() === key; });
+        const mine = q.entries.filter(function (e) { return nameKey(e.user) === key; });
         if (mine.filter(function (e) { return e.status === 'open'; }).length >= cap) return { ok: false, reason: 'viewer_cap' };
         const cool = clampInt(lane.cooldownSecs, 0, 3600, 30) * 1000;
         const last = mine.reduce(function (m, e) { return Math.max(m, e.joinedAt || 0); }, 0);
@@ -506,7 +527,7 @@
       let id = input.id || (input.msgId ? 'm_' + input.msgId : genId());
       if (q.entries.some(function (e) { return e.id === id; })) id = genId();
       const entry = { id: id.slice(0, 80), user: user, text: text, joinedAt: now, status: 'open', doneAt: null,
-        src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: vid || '', held: false, started: false };
+        src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: vid || '', held: false, approved: false, started: false };
       q.entries.push(entry);
       return { ok: true, action: 'added', entry: entry };
     }
@@ -519,7 +540,7 @@
       return { artist: t.slice(0, i).trim(), title: t.slice(i + 3).trim() };
     }
     function markStarted(q, id) { const e = find(q, id); if (!e || e.status !== 'open') return false; e.started = true; return true; }
-    function setHeld(q, id, held) { const e = find(q, id); if (!e || e.status !== 'open') return false; e.held = !!held; return true; }
+    function setHeld(q, id, held) { const e = find(q, id); if (!e || e.status !== 'open') return false; e.held = !!held; e.approved = !held; return true; }
 
     function find(q, id) { return q.entries.find(function (e) { return e.id === id; }) || null; }
 
@@ -583,7 +604,15 @@
     function sanitizeQueues(raw, lanes) {
       const src = isObj(raw) && isObj(raw.lanes) ? raw.lanes : {};
       const out = {};
-      lanes.forEach(function (l) { out[l.id] = sanitizeQueue(Object.prototype.hasOwnProperty.call(src, l.id) ? src[l.id] : null); });
+      lanes.forEach(function (l) {
+        const q = out[l.id] = sanitizeQueue(Object.prototype.hasOwnProperty.call(src, l.id) ? src[l.id] : null);
+        // Data saved before approval was mandatory: a stored YouTube entry that nobody approved goes back to "held".
+        // (The streamer's own hand-added entries count as approved.)
+        if (l.type === 'youtube') q.entries.forEach(function (e) {
+          if (e.src === 'manual') e.approved = true;
+          if (e.status === 'open' && e.approved !== true) e.held = true;
+        });
+      });
       return out;
     }
     function sanitizePlaystate(raw) {
@@ -659,7 +688,7 @@
      * x = first 4 bytes of h as an unsigned big-endian integer. With n names and limit = floor(2^32 / n) * n,
      * x < limit gives the winner index x mod n; otherwise try the next c (rejection sampling: every index is
      * exactly equally likely, no modulo bias). */
-    function canonicalUser(u) { return String(u).toLowerCase(); }
+    function canonicalUser(u) { return nameKey(u); }
     function canonicalList(users) { return users.map(canonicalUser).join('\n'); }
     // Returns the winner index for one 32-bit value, or -1 when the value must be rejected.
     function acceptU32(x, n) {
@@ -867,7 +896,7 @@
       formatAgo: formatAgo, genId: genId,
       // v2
       SCHEMA: SCHEMA, UNREADABLE: UNREADABLE, MOD_WORDS: MOD_WORDS, normalizeKeyUrl: normalizeKeyUrl, keyUrlOrigin: keyUrlOrigin,
-      normalizeRelayUrl: normalizeRelayUrl, modCollision: modCollision, sanitizeBadges: sanitizeBadges, sanitizeEntry: sanitizeEntry, markSeen: markSeen, clearOpen: clearOpen,
+      normalizeRelayUrl: normalizeRelayUrl, modCollision: modCollision, sanitizeBadges: sanitizeBadges, sanitizeEntry: sanitizeEntry, nameKey: nameKey, isApproved: isApproved, isPublic: isPublic, markSeen: markSeen, clearOpen: clearOpen,
       migrate: migrate, canonicalUser: canonicalUser, canonicalList: canonicalList, acceptU32: acceptU32, rejectionIndex: rejectionIndex,
       drawMessage: drawMessage, drawWinners: drawWinners, drawPool: drawPool, previousWinners: previousWinners, seedHex: seedHex,
       sanitizeDraws: sanitizeDraws, addDrawRecord: addDrawRecord, csvCell: csvCell, toCsv: toCsv, entriesCsv: entriesCsv, drawsCsv: drawsCsv,

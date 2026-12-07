@@ -159,7 +159,7 @@ test('YouTube lane joins: id/URL accepted, junk ignored, per-viewer cap, replace
   const q = Core.sanitizeQueue(null);
   assert.equal(Core.addEntry(q, L(), { user: 'Ann', text: 'nonsense' }, 1).reason, 'invalid');
   const a = Core.addEntry(q, L(), { user: 'Ann', text: `https://youtu.be/${ID}`, msgId: 'k:1' }, 1);
-  assert.deepEqual(j([a.action, a.entry.vid, a.entry.text, a.entry.held]), ['added', ID, ID, false]);
+  assert.deepEqual(j([a.action, a.entry.vid, a.entry.text, a.entry.held]), ['added', ID, ID, true]);
   assert.equal(Core.addEntry(q, L(), { user: 'ann', text: ID }, 2).action, 'unchanged');
   assert.equal(Core.addEntry(q, L(), { user: 'ann', text: 'abcdefghijk' }, 3).action, 'updated', 'cap 1: replaced in place');
   assert.equal(q.entries[0].vid, 'abcdefghijk');
@@ -173,7 +173,7 @@ test('YouTube lane joins: id/URL accepted, junk ignored, per-viewer cap, replace
   Core.addEntry(q3, L({ maxEntries: 1 }), { user: 'x', text: 'aaaaaaaaaaa' }, 1);
   assert.equal(Core.addEntry(q3, L({ maxEntries: 1 }), { user: 'y', text: 'bbbbbbbbbbb' }, 2).reason, 'full');
   const q4 = Core.sanitizeQueue(null);
-  assert.equal(Core.addEntry(q4, L({ hold: true }), { user: 'x', text: 'aaaaaaaaaaa' }, 1).entry.held, true);
+  assert.equal(Core.addEntry(q4, L({ hold: false }), { user: 'x', text: 'aaaaaaaaaaa' }, 1).entry.held, true); // a stored hold:false changes nothing
   assert.equal(Core.addEntry(q4, L({ hold: true }), { user: 'streamer', text: 'bbbbbbbbbbb', manual: true }, 2).entry.held, false);
   assert.equal(Core.addEntry(Core.sanitizeQueue(null), L({ open: false }), { user: 'x', text: ID }, 1).reason, 'closed');
 });

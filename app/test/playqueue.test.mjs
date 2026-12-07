@@ -28,7 +28,13 @@ function rig({ lane = {}, autoplay = true, saved = null, entries = 0 } = {}) {
     remove: (id) => Core.removeEntry(q, id), markStarted: (id) => Core.markStarted(q, id),
     persist: (p) => saves.push(p), autoplay
   });
-  const add = (user, vid, o = {}) => Core.addEntry(q, { ...L, ...o }, { user, text: vid, msgId: user + vid }, clock.t).entry;
+  // add() models a request the streamer approved (that is the only kind that may play); pass { chat: true } for a raw chat request.
+  const add = (user, vid, o = {}) => {
+    const { chat, ...lane } = o;
+    const e = Core.addEntry(q, { ...L, ...lane }, { user, text: vid, msgId: user + vid }, clock.t).entry;
+    if (!chat && e.held) Core.setHeld(q, e.id, false);
+    return e;
+  };
   const tick = (ms) => { clock.t += ms; ctl.tick(); };
   for (let i = 0; i < entries; i++) add('u' + i, V(i + 1));
   return { L, q, clock, calls, player, saves, done, ctl, add, tick, loads: () => calls.filter((c) => c[0] === 'load') };
@@ -80,12 +86,12 @@ test('error: shows "can\'t be played here" briefly, then marks it done (with the
 });
 
 test('approval hold: held entries never start; approving one starts it; the playing one is not interrupted by a new held entry', () => {
-  const r = rig({ lane: { hold: true } });
-  const a = r.add('ann', V(1)); r.ctl.sync();
+  const r = rig();
+  const a = r.add('ann', V(1), { chat: true }); r.ctl.sync();
   assert.deepEqual(j([a.held, r.ctl.status().phase, r.loads().length, r.ctl.status().label]), [true, 'held', 0, 'Waiting for your approval']);
   Core.setHeld(r.q, a.id, false); r.ctl.sync();
   assert.deepEqual(j([r.loads().length, r.ctl.status().phase]), [1, 'loading']);
-  r.add('bo', V(2)); r.add('cy', V(3)); r.ctl.sync();
+  r.add('bo', V(2), { chat: true }); r.add('cy', V(3), { chat: true }); r.ctl.sync();
   assert.equal(r.loads().length, 1);
   r.ctl.onPlayerState(0); // ended: next is held, so wait
   assert.deepEqual(j([r.ctl.status().phase, r.loads().length]), ['held', 1]);
@@ -178,7 +184,7 @@ test('reload: finished, removed or held entries never come back; empty queue is 
   assert.equal(e.ctl.restore({ id: 'x', t: 3 }), false);
   e.ctl.sync();
   assert.deepEqual(j([e.ctl.status().phase, e.calls.length]), ['idle', 0]);
-  const h = rig({ lane: { hold: true } }); const he = h.add('a', V(1));
+  const h = rig(); const he = h.add('a', V(1), { chat: true });
   assert.equal(h.ctl.restore({ id: he.id, t: 5 }), false, 'held');
   assert.equal(rig({}).ctl.restore(null), false);
 });

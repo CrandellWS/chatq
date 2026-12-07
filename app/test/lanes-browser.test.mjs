@@ -63,7 +63,7 @@ for (const [label, lanes, n] of [['zero lanes (fresh install)', null, 1], ['one 
   });
 }
 
-const seedQ = (...ids) => ({ v: 3, lanes: { vid: { entries: ids.map((id, i) => ({ id, user: 'u' + i, text: String(i).repeat(11), vid: String(i).repeat(11), status: 'open', joinedAt: i + 1, started: false })) } } });
+const seedQ = (...ids) => ({ v: 3, lanes: { vid: { entries: ids.map((id, i) => ({ id, user: 'u' + i, text: String(i).repeat(11), vid: String(i).repeat(11), status: 'open', joinedAt: i + 1, started: false, approved: true })) } } });
 
 test('YouTube lane renders thumbnail markup and a player container; CSP gets exactly the YouTube additions; YouTube is not contacted', async (t) => {
   if (!chrome) return t.skip('NOT RUN: no Chrome');
@@ -80,6 +80,9 @@ test('YouTube lane renders thumbnail markup and a player container; CSP gets exa
     [`https://i.ytimg.com/vi/${ID}/hqdefault.jpg`, 'https://i.ytimg.com/vi/aaaaaaaaaaa/hqdefault.jpg']);
   // the player container: one panel, a stage, and (after the settle time) the frame on the nocookie host
   assert.equal(await page.eval("document.querySelectorAll('#ytPlayers .ytbox .ytstage').length"), 1);
+  await sleep(1500);
+  assert.equal(await page.eval('__chatqTest.frames().filter(Boolean).length'), 0, 'nothing plays until the streamer approves');
+  await page.eval("document.querySelector('#list [data-act=approve]').click(), true");
   await page.waitFor("__chatqTest.frames().length === 1 && !!__chatqTest.frames()[0]", 12000);
   assert.match(await page.eval('__chatqTest.frames()[0].src'), new RegExp(`^https://www\\.youtube-nocookie\\.com/embed/${ID}\\?`));
   assert.equal(await page.eval('__chatqTest.frames()[0].getAttribute("referrerpolicy")'), 'strict-origin-when-cross-origin');

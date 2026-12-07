@@ -51,10 +51,14 @@
       persist(!o.autoplay);
       changed();
     }
-    function nextEntry() { return open().find(function (e) { return !e.held && e.vid; }) || null; }
+    // Only an entry the streamer explicitly approved is ever played (e.approved is set by Approve / Approve all / add by hand).
+    // The lane's "hold" setting is not consulted here on purpose: a stored setting cannot switch approval off.
+    function ok(e) { return !!e.vid && e.approved === true && !e.held; }
+    function waiting(e) { return !!e.vid && !ok(e); }
+    function nextEntry() { return open().find(ok) || null; }
     function idle() {
       st.id = null; st.vid = ''; st.blocked = false; st.err = null; st.pos = 0;
-      const anyHeld = open().some(function (e) { return e.held; });
+      const anyHeld = open().some(waiting);
       st.phase = anyHeld ? 'held' : 'idle'; st.note = '';
       persist(false);
     }
@@ -75,7 +79,7 @@
       const n = nextEntry();
       if (n) { begin(n, { autoplay: true }); return; }
       const was = st.phase;
-      st.phase = open().some(function (e) { return e.held; }) ? 'held' : 'idle';
+      st.phase = open().some(waiting) ? 'held' : 'idle';
       if (was !== st.phase) changed();
     }
 
@@ -95,7 +99,7 @@
       restore: function (saved) {
         if (st.id || st.unavail || !saved || typeof saved.id !== 'string') return false;
         if (Number.isFinite(saved.vol)) st.vol = saved.vol;
-        const e = open().find(function (x) { return x.id === saved.id && x.vid && !x.held; });
+        const e = open().find(function (x) { return x.id === saved.id && ok(x); });
         if (!e) return false;
         st.resumed = true;
         begin(e, { start: Number(saved.t) || 0, autoplay: !!d.autoplay && !saved.paused, paused: saved.paused === true });
@@ -174,7 +178,7 @@
         else if (st.phase === 'paused') label = 'Paused';
         else if (st.phase === 'playing') label = 'Playing';
         return { phase: st.phase, id: st.id, vid: st.vid, user: cur ? cur.user : '', pos: Math.floor(st.pos), needsClick: needsClick, label: label,
-          vol: st.vol, err: st.err, next: open1.filter(function (e) { return e.id !== st.id && !e.held && e.vid; }).slice(0, 3).map(function (e) { return { id: e.id, user: e.user, vid: e.vid }; }) };
+          vol: st.vol, err: st.err, next: open1.filter(function (e) { return e.id !== st.id && ok(e); }).slice(0, 3).map(function (e) { return { id: e.id, user: e.user, vid: e.vid }; }) };
       }
     };
   }

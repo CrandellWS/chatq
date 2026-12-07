@@ -121,8 +121,9 @@ embedded player (IFrame Player API from `https://www.youtube.com/iframe_api`, fr
 `https://www.youtube-nocookie.com/embed/<id>`).
 
 **Safety:** the videos are whatever your viewers send. You are responsible for what plays on your stream (copyright,
-Kick's and YouTube's rules). **Hold videos for my approval before they play** (lane setting, off by default) shows every
-request in the list with an *Approve* button and plays nothing until you approve it. Limits against spam: videos per
+Kick's and YouTube's rules). **Approval is always required** (there is no setting to turn it off): every viewer request waits in your dock with an
+*Approve* button (or *Approve all*), plays nothing and is not shown on the stream overlay or Now Playing card until you
+approve it. Only entries you approve, or add by hand, ever play, whatever a saved settings file says. Limits against spam: videos per
 viewer at a time (default 1: a new request replaces the viewer's waiting one, but never the video that is playing),
 max videos in the queue, and an optional max play time per video in minutes (0 = no limit; checked against the player's
 current time, no API needed).
@@ -149,11 +150,11 @@ need for this. So the **overlay is the player and the controls must be an OBS do
 2. In that browser source's properties: **Control audio via OBS: ON** (the video's sound then appears in OBS's Audio Mixer
    and is controlled there), **Shutdown source when not visible: OFF**, **Refresh browser when scene becomes active: OFF**
    (either of those two would stop or restart the video). OBS browser sources may autoplay with sound, so no click is
-   needed: the first video starts by itself and the queue auto-advances.
+   needed: once you have approved a video it starts by itself and the queue auto-advances through approved videos.
 3. Dock: *Docks, Custom Browser Docks*, URL = the **Controls URL** (`https://YOUR-CHATQ-PAGE/index.html?view=remote&yt=1`).
    The dock gets Skip, Remove, Pause/Resume, Volume, Approve and the held list, sends them to the overlay over
    `BroadcastChannel` (same OBS = same browser profile), and shows what the overlay reports: now playing, position,
-   errors. Lane settings (caps, hold, ...) are edited in the dock too.
+   errors. Lane settings (caps, ...) are edited in the dock too.
 4. The overlay shows a compact *Now playing* line (requester, id) under the video and the next entries in its list.
 
 **Resume after a refresh, restart or reboot:** lanes, entries and settings live in the browser's storage; for the
@@ -197,7 +198,7 @@ Add a lane of type **Song requests** (Lanes, suggested command `!sr`; `!q` keeps
   that song was played.
 - Max songs in the queue, open/closed, overlay visibility, like every lane. Your own *Add by hand* skips the viewer limits.
 - If the text is a **YouTube video code or link** it goes to your **YouTube lane** when you have one (so it gets that lane's
-  approval switch and player). With no YouTube lane it stays a song request and shows the thumbnail. A bare 11-letter word
+  mandatory approval and player). With no YouTube lane it stays a song request and shows the thumbnail. A bare 11-letter word
   such as a song called "Radioactive" is not mistaken for a video code (a bare code needs a digit, `-`, `_` or a capital
   letter inside it; a pasted link always counts).
 - Nothing plays by itself: a song request is a line in your list until **you** play the song and press **Done**.
