@@ -1,5 +1,9 @@
 # ChatQ
 
+**Use it now (free, no install):** https://crandellws.github.io/chatq/app/  
+**Learn how it works:** https://crandellws.github.io/chatq/app/learn.html  
+**Now Playing overlay for OBS:** https://crandellws.github.io/chatq/app/?view=nowplaying
+
 A free, open-source chat queue for Kick streamers. Viewers type `!q` (plus a song,
 a game name, anything) in chat and land in a list you run from a web page or an
 OBS dock; an OBS overlay shows the queue on stream. Includes a verifiable giveaway
