@@ -16,12 +16,15 @@
      YouTube lane: ONLY when a saved lane has type "youtube" (or the URL has yt=1) the policy also allows the IFrame
      API script (script-src https://www.youtube.com), the player frame (frame-src https://www.youtube-nocookie.com
      https://www.youtube.com) and thumbnails (img-src https://i.ytimg.com). Nothing else. A SONG lane (or the Now Playing
-     overlay) adds ONLY the thumbnail host, because a song request can be a video id. Without a YouTube lane the
+     overlay) adds ONLY the thumbnail host, because a song request can be a video id.
+     MUSIC PROVIDER lanes: a Spotify lane adds frame-src https://open.spotify.com, a SoundCloud lane frame-src https://w.soundcloud.com,
+     a Jamendo lane connect-src https://api.jamendo.com and media-src https://prod-1.storage.jamendo.com. Each only when such a lane exists. Without a YouTube lane the
      policy is byte for byte the one it was before lanes existed. -->
 <script>
 'use strict';
 (function () {
   var yt = false;
+  var sp = false, sc = false, jam = false; // music provider lanes: each adds ONLY its own host (Spotify frame, SoundCloud frame, Jamendo API + audio)
   var img = false; // thumbnails only (img-src https://i.ytimg.com): song lanes and the Now Playing overlay show them; no scripts, no frames
   var origins = [];
   var relay = [];
@@ -53,19 +56,25 @@
     try { saved = JSON.parse(window.localStorage.getItem('chatqueue_settings') || 'null'); } catch (e) { saved = null; }
     if (saved && typeof saved === 'object') add(saved.keyUrl);
     if (new URLSearchParams(location.search).get('yt') === '1') yt = true;
-    if (saved && Array.isArray(saved.lanes)) saved.lanes.forEach(function (l) { if (l && l.type === 'youtube') yt = true; if (l && l.type === 'songs') img = true; });
+    if (saved && Array.isArray(saved.lanes)) saved.lanes.forEach(function (l) { if (l && l.type === 'youtube') yt = true; if (l && l.type === 'songs') img = true; if (l && l.type === 'spotify') sp = true; if (l && l.type === 'soundcloud') sc = true; if (l && l.type === 'jamendo') jam = true; });
+    var qs = new URLSearchParams(location.search);
+    if (qs.has('spotify')) sp = true;
+    if (qs.has('sc')) sc = true;
+    if (qs.has('jam')) jam = true;
     if (new URLSearchParams(location.search).has('sr') || new URLSearchParams(location.search).get('view') === 'nowplaying') img = true;
     addRelay(new URLSearchParams(location.search).get('relay'));
     if (saved && typeof saved === 'object') addRelay(saved.relayUrl);
-  } catch (e) { origins = []; relay = []; yt = false; img = false; }
+  } catch (e) { origins = []; relay = []; yt = false; img = false; sp = false; sc = false; jam = false; }
   var extra = origins.concat(relay);
+  var frames = (yt ? ['https://www.youtube-nocookie.com', 'https://www.youtube.com'] : []).concat(sp ? ['https://open.spotify.com'] : [], sc ? ['https://w.soundcloud.com'] : []);
   var m = document.createElement('meta');
   m.httpEquiv = 'Content-Security-Policy';
   m.content = "default-src 'none'; script-src 'unsafe-inline'" + (yt ? ' https://www.youtube.com' : '') +
-    "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (extra.length ? ' ' + extra.join(' ') : '') +
-    (yt ? '; frame-src https://www.youtube-nocookie.com https://www.youtube.com' : '') +
-    '; img-src data:' + (yt || img ? ' https://i.ytimg.com' : '') + "; base-uri 'none'; form-action 'none'";
+    "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (extra.length ? ' ' + extra.join(' ') : '') + (jam ? ' https://api.jamendo.com' : '') +
+    (frames.length ? '; frame-src ' + frames.join(' ') : '') +
+    '; img-src data:' + (yt || img ? ' https://i.ytimg.com' : '') + (jam ? '; media-src https://prod-1.storage.jamendo.com' : '') + "; base-uri 'none'; form-action 'none'";
   window.__chatqImg = yt || img; // the app only builds thumbnail <img> tags if this policy allows them
+  window.__chatqMusic = { spotify: sp, soundcloud: sc, jamendo: jam }; // which provider hosts this page's policy allows
   window.__chatqYt = yt; // the app only loads the YouTube player if this policy allows it
   document.head.appendChild(m);
   window.__chatqKeyOrigins = origins.slice(); // read by the app: a keyUrl is only fetched if its origin is allowed here
@@ -256,6 +265,13 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 @keyframes qOut{from{opacity:1;max-height:3em}to{opacity:0;transform:translateX(.8em);max-height:0;padding-top:0;padding-bottom:0;margin:0}}
 @media (prefers-reduced-motion:reduce){.enter,.leave{animation-duration:.01s}}
 
+/* ---------- music provider player ---------- */
+.mstage{margin:.4em 0}
+.mslot{max-width:560px}
+.mslot iframe,.mslot audio{display:block;width:100%;border-radius:12px}
+.ov-music .hint,.ov-music .mslot{font-size:.8em}
+.tag.pv{background:var(--accent2);color:#fff}
+
 /* ---------- Now Playing card (OBS) ----------
    To recolor it, change the four --np-* values below (that is exercise 2 in learn.html). */
 .nowplaying{--np-accent:#53fc18;--np-bg:rgba(14,16,20,.82);--np-text:#ffffff;--np-muted:#b4bccb;
@@ -328,6 +344,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
   <div id="notice" class="notice" role="status" aria-live="polite"></div>
 
   <div id="ytPlayers"></div>
+  <div id="musicPlayers"></div>
 
   <section class="panel" aria-labelledby="queueHeading">
     <div class="toolbar">
@@ -452,10 +469,11 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       <label for="laneAddCmd" class="vh">Lane chat command</label>
       <input id="laneAddCmd" type="text" placeholder="!command" maxlength="25" spellcheck="false" autocapitalize="off">
       <label for="laneAddType" class="vh">Lane type</label>
-      <select id="laneAddType"><option value="text">Text queue (songs, games, anything)</option><option value="songs">Song requests (!sr artist - title)</option><option value="youtube">YouTube videos</option></select>
+      <select id="laneAddType"><option value="text">Text queue (songs, games, anything)</option><option value="songs">Song requests (!sr artist - title)</option><option value="youtube">YouTube videos</option><option value="spotify">Spotify tracks (embed, needs approval)</option><option value="soundcloud">SoundCloud tracks (embed, needs approval)</option><option value="jamendo">Jamendo search (stream-safe, needs your free key)</option></select>
       <button type="submit" class="btn">Add lane</button>
     </form>
     <span class="err" id="laneAddErr" aria-live="polite"></span>
+    <p class="safety" id="musicSafety"><b>Music provider lanes.</b> <b>Spotify:</b> viewers send a Spotify track id or link; after you approve it, ChatQ shows Spotify's own embedded player. Full songs play only if you are logged into Spotify with <b>Premium</b> in that same browser or OBS source; otherwise Spotify plays 30-second previews. <b>SoundCloud:</b> a soundcloud.com track link or <code>artist/track</code>, shown in SoundCloud's own widget after approval. <b>Jamendo:</b> viewers type words, ChatQ searches Jamendo with <b>your own</b> free client_id and queues the top result, then plays Jamendo's audio stream after approval. Nothing is embedded or played before you press Approve, and requests waiting for approval never appear on the stream overlay. Copyright: Spotify and SoundCloud tracks are other people's music; playing them on a live stream can break copyright rules and the risk is yours. Jamendo's free streaming is for personal use: for streaming to an audience you need a Jamendo Licensing plan that covers it, see <a href="https://licensing.jamendo.com/en/legal/termsofuse" target="_blank" rel="noopener noreferrer">Jamendo's terms</a>.</p>
     <p class="safety" id="ytSafety">YouTube lane: viewers choose what plays. You are responsible for what plays on your stream (copyright, Kick and YouTube rules). Turn on <b>Hold videos for my approval</b> to see every request before it can play. ChatQ uses no YouTube API key and fetches no titles: it shows the requester, the 11-character video id and the thumbnail, and plays through YouTube's own embedded player. Some videos cannot be embedded; those are skipped.</p>
   </details>
 
@@ -465,6 +483,11 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       <div class="field">
         <label for="setRows">Overlay rows</label>
         <input id="setRows" type="number" min="1" max="30" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="setJamId">Your Jamendo client_id (for the Jamendo lane; kept in this browser only)</label>
+        <input id="setJamId" type="password" maxlength="40" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="free key from devportal.jamendo.com">
+        <span class="err" id="setJamErr" aria-live="polite"></span>
       </div>
       <div class="field">
         <label for="setNowCmd">Now Playing command (shows the card for a few seconds; empty = off)</label>
@@ -939,7 +962,10 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       lanes: null,
       // new in v3.2: the optional "!song" chat command that pops the Now Playing card (display only: it never posts in chat)
       // and how many seconds the card stays up. '' = off.
-      nowCmd: '', nowSecs: 8
+      nowCmd: '', nowSecs: 8,
+      // new in v3.3: the streamer's OWN free Jamendo client_id for the Jamendo lane. Stored in this browser only, never in a URL,
+      // never exported, never part of the code.
+      jamendoId: ''
     };
     // Mod command words are fixed (the "!" prefix is the same as the join command's, which always starts with "!").
     const MOD_WORDS = ['next', 'clear', 'open', 'close', 'draw'];
@@ -1040,9 +1066,15 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     function typeDefaults(type) {
       if (type === 'youtube') return { name: 'YouTube', command: '!yt', type: 'youtube', maxEntries: 50, textMode: false };
       if (type === 'songs') return { name: 'Songs', command: '!sr', type: 'songs', maxEntries: 50, textMode: true };
+      if (type === 'spotify') return { name: 'Spotify', command: '!spotify', type: 'spotify', maxEntries: 50, textMode: false, hold: true };
+      if (type === 'soundcloud') return { name: 'SoundCloud', command: '!sc', type: 'soundcloud', maxEntries: 50, textMode: false, hold: true };
+      if (type === 'jamendo') return { name: 'Jamendo', command: '!jam', type: 'jamendo', maxEntries: 50, textMode: false, hold: true };
       return { name: 'Queue', command: '!q', type: 'text' };
     }
-    function laneType(t) { return t === 'youtube' ? 'youtube' : t === 'songs' ? 'songs' : 'text'; }
+    // Music PROVIDER lanes: each plays one service's own embed (Spotify, SoundCloud) or audio stream (Jamendo). All need approval first.
+    const MUSIC_TYPES = ['spotify', 'soundcloud', 'jamendo'];
+    function isMusic(type) { return MUSIC_TYPES.indexOf(type) !== -1; }
+    function laneType(t) { return t === 'youtube' ? 'youtube' : t === 'songs' ? 'songs' : isMusic(t) ? t : 'text'; }
     function sanitizeLane(raw) {
       if (!isObj(raw) || !validId(raw.id)) return null;
       const type = laneType(raw.type);
@@ -1053,14 +1085,15 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
         id: raw.id, name: cleanText(raw.name, 24) || d.name, command: command, type: type,
         open: typeof raw.open === 'boolean' ? raw.open : true,
         maxEntries: clampInt(raw.maxEntries, 1, MAX_ENTRIES_CAP, d.maxEntries),
-        textMode: type === 'youtube' ? false : type === 'songs' ? true : (typeof raw.textMode === 'boolean' ? raw.textMode : true),
+        textMode: type === 'youtube' || isMusic(type) ? false : type === 'songs' ? true : (typeof raw.textMode === 'boolean' ? raw.textMode : true),
         overlay: typeof raw.overlay === 'boolean' ? raw.overlay : true,
-        perViewer: type === 'youtube' || type === 'songs' ? clampInt(raw.perViewer, 1, 10, 1) : 1,
-        cooldownSecs: type === 'songs' ? clampInt(raw.cooldownSecs, 0, 3600, 30) : 30,
-        hold: type === 'youtube' && raw.hold === true,
+        perViewer: type === 'youtube' || type === 'songs' || isMusic(type) ? clampInt(raw.perViewer, 1, 10, 1) : 1,
+        cooldownSecs: type === 'songs' || isMusic(type) ? clampInt(raw.cooldownSecs, 0, 3600, 30) : 30,
+        // music provider lanes ALWAYS hold requests for the streamer's approval (nothing plays or embeds before that)
+        hold: isMusic(type) || (type === 'youtube' && raw.hold === true),
         maxPlayMins: type === 'youtube' ? clampInt(raw.maxPlayMins, 0, 600, 0) : 0,
         volume: type === 'youtube' ? clampInt(raw.volume, 0, 100, 100) : 100,
-        playInOverlay: type === 'youtube' && raw.playInOverlay === true
+        playInOverlay: (type === 'youtube' || isMusic(type)) && raw.playInOverlay === true
       };
     }
     // Always returns 1..MAX_LANES lanes with unique ids and unique commands (a later duplicate is dropped).
@@ -1099,11 +1132,16 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       for (let i = 0; i < lanes.length; i++) {
         const rest = matchCommand(message, lanes[i].command);
         if (rest === null) continue;
-        // A song request that is really a YouTube id or link goes to the YouTube lane (if there is one): that lane
-        // has the thumbnail, the player and the "hold for approval" switch. Without a YouTube lane it stays a song.
-        if (lanes[i].type === 'songs' && songVideoId(rest)) {
-          const yt = lanes.find(function (l) { return l.type === 'youtube'; });
-          if (yt) return { lane: yt, rest: rest };
+        // A song request (!sr) is routed by what it contains: a YouTube id/link -> the YouTube lane, a Spotify track id/link -> the
+        // Spotify lane, "soundcloud artist/track" or a soundcloud.com link -> the SoundCloud lane, "jamendo <words>" -> the Jamendo
+        // lane. Each only if you HAVE such a lane; otherwise it stays an ordinary song request. Per-lane commands (!yt, !spotify,
+        // !sc, !jam) always work too and never need detection.
+        if (lanes[i].type === 'songs') {
+          const hit = detectProvider(rest);
+          if (hit) {
+            const target = lanes.find(function (l) { return l.type === hit.type; });
+            if (target) return { lane: target, rest: hit.rest };
+          }
         }
         return { lane: lanes[i], rest: rest };
       }
@@ -1111,6 +1149,19 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     }
     // The text after the first word of a command line ("!next songs" -> "songs").
     function commandArg(message) { return String(message == null ? '' : message).trim().replace(/^\S+\s*/, ''); }
+    // What does an !sr request contain? -> { type, rest } or null. Strict parsers decide; nothing here touches the network.
+    function detectProvider(rest) {
+      if (songVideoId(rest)) return { type: 'youtube', rest: rest };
+      if (parseSpotifyId(rest, true)) return { type: 'spotify', rest: rest };
+      const sc = /^(soundcloud)\s+(\S.*)$/i.exec(String(rest || '').trim());
+      if (sc && parseSoundcloudPath(sc[2])) return { type: 'soundcloud', rest: sc[2] };
+      // a bare "artist/track" is NOT detected here: "AC/DC - Thunderstruck" is a band, not a SoundCloud track. Links and the
+      // "soundcloud artist/track" form are; a !sc lane accepts the bare short form.
+      if (!sc && /^(https?:\/\/)?(www\.|m\.)?soundcloud\.com\//i.test(String(rest || '').trim().split(/\s+/)[0]) && parseSoundcloudPath(rest)) return { type: 'soundcloud', rest: rest };
+      const jm = /^jamendo\s+(\S.*)$/i.exec(String(rest || '').trim());
+      if (jm) return { type: 'jamendo', rest: jm[1] };
+      return null;
+    }
     function laneId() { return 'l' + Math.random().toString(36).slice(2, 8); }
     function checkLaneCommand(settings, command, exceptId) {
       const c = normalizeCommand(command);
@@ -1193,6 +1244,90 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
     }
     function thumbUrl(vid) { return VID_RE.test(vid) ? 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg' : ''; }
 
+    /* ---------- music providers: STRICT id parsers (syntax only, no network) ----------
+     * Whatever a viewer types is first reduced to a small validated token here. Only that token is ever used to build an embed
+     * address, and only through encodeURIComponent / fixed templates, so chat text can never become part of a URL by accident. */
+    const SPOTIFY_ID_RE = /^[A-Za-z0-9]{22}$/;
+    const SPOTIFY_HOSTS = ['open.spotify.com'];
+    // Spotify track id (22 base62 characters) from: the bare id, an open.spotify.com/track/<id> link (also /intl-xx/track/<id>,
+    // any ?si= tracking), or a spotify:track:<id> uri. `bareStrict`: a bare 22-letter word must look random (digit or inner capital)
+    // so a 22-letter song title is not mistaken for an id (used by the smart !sr routing; a !spotify lane accepts any 22 base62).
+    function parseSpotifyId(input, bareStrict) {
+      const t = String(input == null ? '' : input).trim();
+      if (!t || t.length > 600) return null;
+      const tok = t.split(/\s+/)[0];
+      if (SPOTIFY_ID_RE.test(tok)) return bareStrict && !/[0-9]|.[A-Z]/.test(tok) ? null : tok;
+      const uri = /^spotify:track:([A-Za-z0-9]{22})$/.exec(tok);
+      if (uri) return uri[1];
+      let s = tok;
+      if (/^open\.spotify\.com\//i.test(s)) s = 'https://' + s;
+      if (!/^https?:\/\//i.test(s)) return null;
+      let u;
+      try { u = new URL(s); } catch (e) { return null; }
+      if (u.protocol !== 'https:' || u.username || u.password || u.port || SPOTIFY_HOSTS.indexOf(u.hostname.toLowerCase()) === -1) return null;
+      const m = /^\/(?:intl-[a-z]{2,5}(?:-[a-z]{2,4})?\/)?track\/([A-Za-z0-9]{22})\/?$/.exec(u.pathname);
+      return m ? m[1] : null;
+    }
+    // SoundCloud track = "artist/track" (two url slugs). Accepts a soundcloud.com / www. / m. link, or the short chat-friendly form
+    // "artist/track" (chat link filters often block links). Slugs: letters, digits, "-" and "_" only. Playlists (/sets/), profile
+    // pages and site sections are refused. Returns the canonical "artist/track" or null.
+    const SC_HOSTS = ['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com'];
+    const SC_SLUG_RE = /^[A-Za-z0-9_-]{1,100}$/;
+    const SC_RESERVED = ['discover', 'stream', 'you', 'search', 'upload', 'settings', 'charts', 'feed', 'pages', 'terms-of-use', 'popular', 'mobile', 'notifications', 'messages', 'people', 'stations', 'tags', 'jobs', 'imprint', 'community-guidelines', 'creators', 'go'];
+    function parseSoundcloudPath(input) {
+      const t = String(input == null ? '' : input).trim();
+      if (!t || t.length > 400) return null;
+      let tok = t.split(/\s+/)[0];
+      let path;
+      if (/^(https?:\/\/)?(www\.|m\.)?soundcloud\.com\//i.test(tok)) {
+        let u;
+        try { u = new URL(/^https?:/i.test(tok) ? tok : 'https://' + tok); } catch (e) { return null; }
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+        if (u.username || u.password || u.port || SC_HOSTS.indexOf(u.hostname.toLowerCase()) === -1) return null;
+        path = u.pathname.replace(/^\/+|\/+$/g, '');
+      } else {
+        path = tok.replace(/^\/+|\/+$/g, '');
+      }
+      const parts = path.split('/');
+      if (parts.length !== 2 || !SC_SLUG_RE.test(parts[0]) || !SC_SLUG_RE.test(parts[1])) return null;
+      if (SC_RESERVED.indexOf(parts[0].toLowerCase()) !== -1 || ['sets', 'likes', 'reposts', 'tracks', 'albums', 'followers', 'following', 'popular-tracks', 'comments'].indexOf(parts[1].toLowerCase()) !== -1) return null;
+      return parts[0] + '/' + parts[1];
+    }
+    // Official embed addresses, built ONLY from validated ids/paths.
+    function spotifyEmbedUrl(id) { return SPOTIFY_ID_RE.test(id) ? 'https://open.spotify.com/embed/track/' + id : ''; }
+    function soundcloudEmbedUrl(path) {
+      const p = parseSoundcloudPath(path);
+      return p && p === path ? 'https://w.soundcloud.com/player/?url=' + encodeURIComponent('https://soundcloud.com/' + p) + '&auto_play=true&hide_related=true&show_comments=false&visual=false' : '';
+    }
+    // Jamendo: the streamer's own client_id (free, from devportal.jamendo.com): letters/digits only. The audio address that comes
+    // back from the API is accepted ONLY from Jamendo's documented audio host over https.
+    const JAMENDO_ID_RE = /^[A-Za-z0-9]{4,40}$/;
+    const JAMENDO_AUDIO_HOSTS = ['prod-1.storage.jamendo.com'];
+    function jamendoAudioUrl(u) {
+      if (typeof u !== 'string' || !u || u.length > 600 || /[\s"'<>]/.test(u)) return '';
+      let x;
+      try { x = new URL(u); } catch (e) { return ''; }
+      if (x.protocol !== 'https:' || x.username || x.password || x.port || JAMENDO_AUDIO_HOSTS.indexOf(x.hostname) === -1) return '';
+      return x.href;
+    }
+    // Reduce ONE raw Jamendo API result to the few fields ChatQ keeps, or null if it is not usable. Everything is validated.
+    function sanitizeJamendoTrack(r) {
+      if (!isObj(r)) return null;
+      const id = typeof r.id === 'string' || typeof r.id === 'number' ? String(r.id) : '';
+      const audio = jamendoAudioUrl(r.audio);
+      if (!/^\d{1,12}$/.test(id) || !audio) return null;
+      const name = cleanText(typeof r.name === 'string' ? r.name : '', 100), artist = cleanText(typeof r.artist_name === 'string' ? r.artist_name : '', 80);
+      if (!name) return null;
+      return { id: id, title: name, artist: artist, audio: audio };
+    }
+    // The Jamendo search address for a viewer's words. The key and the words are encoded; nothing else is variable.
+    function jamendoSearchUrl(clientId, words) {
+      if (!JAMENDO_ID_RE.test(String(clientId || ''))) return '';
+      const q = cleanText(words, 80);
+      if (!q) return '';
+      return 'https://api.jamendo.com/v3.0/tracks/?client_id=' + encodeURIComponent(clientId) + '&format=json&limit=1&audioformat=mp32&search=' + encodeURIComponent(q);
+    }
+
     function sanitizeSettings(raw) {
       const r = raw && typeof raw === 'object' ? raw : {};
       const s = Object.assign({}, DEFAULT_SETTINGS);
@@ -1216,6 +1351,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       s.nowCmd = normalizeCommand(r.nowCmd) || '';
       if (s.nowCmd && (s.lanes.some(function (l) { return l.command.toLowerCase() === s.nowCmd.toLowerCase(); }) || (s.modCommands && modCollision(s.nowCmd)))) s.nowCmd = ''; // a lane command wins
       s.nowSecs = clampInt(r.nowSecs, 2, 60, DEFAULT_SETTINGS.nowSecs);
+      s.jamendoId = typeof r.jamendoId === 'string' && JAMENDO_ID_RE.test(r.jamendoId.trim()) ? r.jamendoId.trim() : '';
       if (s.modCommands && s.lanes.some(function (l) { return modCollision(l.command); })) s.modCommands = false; // collision: the join command wins
       s.drawCount = clampInt(r.drawCount, 1, DRAW_MAX_WINNERS, DEFAULT_SETTINGS.drawCount);
       if (typeof r.drawExclude === 'boolean') s.drawExclude = r.drawExclude;
@@ -1259,6 +1395,13 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
         // new in v3: YouTube lane entries
         vid: typeof e.vid === 'string' && VID_RE.test(e.vid) ? e.vid : '', held: e.held === true, started: e.started === true
       };
+      // new in v3.3: provider entries. prov + pid are re-validated every time they are loaded, so a hand-edited or hostile save
+      // can never put anything but a real id, path or Jamendo audio address into an embed.
+      const prov = isMusic(e.prov) ? e.prov : '';
+      const pid = typeof e.pid === 'string' ? e.pid : '';
+      if (prov === 'spotify' && SPOTIFY_ID_RE.test(pid)) { out.prov = prov; out.pid = pid; }
+      else if (prov === 'soundcloud' && parseSoundcloudPath(pid) === pid) { out.prov = prov; out.pid = pid; }
+      else if (prov === 'jamendo' && /^\d{1,12}$/.test(pid) && jamendoAudioUrl(e.audio)) { out.prov = prov; out.pid = pid; out.audio = jamendoAudioUrl(e.audio); }
       if (Number.isFinite(e.err)) out.err = e.err;
       return out;
     }
@@ -1316,6 +1459,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       if (!settings.open && !input.manual) return { ok: false, reason: 'closed' };
       if (settings.type === 'youtube') return addVideo(q, settings, input, now);
       if (settings.type === 'songs') return addSong(q, settings, input, now);
+      if (isMusic(settings.type)) return addTrack(q, settings, input, now);
       const user = cleanUser(input.user);
       const key = user.toLowerCase();
       const text = settings.textMode ? cleanText(input.text, MAX_TEXT) : '';
@@ -1394,6 +1538,39 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       if (q.entries.some(function (e) { return e.id === id; })) id = genId();
       const entry = { id: id.slice(0, 80), user: user, text: text, joinedAt: now, status: 'open', doneAt: null,
         src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: vid || '', held: false, started: false };
+      q.entries.push(entry);
+      return { ok: true, action: 'added', entry: entry };
+    }
+    /* Provider lane join (Spotify / SoundCloud / Jamendo). input.text is what followed the command.
+     *   spotify    -> a track id or open.spotify.com link;  soundcloud -> "artist/track" or a soundcloud.com link
+     *   jamendo    -> the page already searched Jamendo and passes the result as input.track (see sanitizeJamendoTrack)
+     * Anything else is 'invalid' and ignored silently. Same viewer limit and cooldown as the song lane. The entry is ALWAYS held:
+     * nothing is embedded or played until the streamer presses Approve. */
+    function addTrack(q, lane, input, now) {
+      let pid = '', text = '', audio = '';
+      if (lane.type === 'spotify') { pid = parseSpotifyId(input.text) || ''; text = 'Spotify track ' + pid; }
+      else if (lane.type === 'soundcloud') { pid = parseSoundcloudPath(input.text) || ''; text = pid; }
+      else if (lane.type === 'jamendo') {
+        const tr = sanitizeJamendoTrack(input.track);
+        if (tr) { pid = tr.id; audio = tr.audio; text = tr.artist ? tr.artist + ' - ' + tr.title : tr.title; }
+      }
+      if (!pid) return { ok: false, reason: 'invalid' };
+      const user = cleanUser(input.user);
+      const key = user.toLowerCase();
+      if (!input.manual) {
+        const mine = q.entries.filter(function (e) { return e.user.toLowerCase() === key; });
+        if (mine.filter(function (e) { return e.status === 'open'; }).length >= clampInt(lane.perViewer, 1, 10, 1)) return { ok: false, reason: 'viewer_cap' };
+        const cool = clampInt(lane.cooldownSecs, 0, 3600, 30) * 1000;
+        const last = mine.reduce(function (m, e) { return Math.max(m, e.joinedAt || 0); }, 0);
+        if (cool > 0 && last && now - last < cool) return { ok: false, reason: 'cooldown', waitSecs: Math.ceil((cool - (now - last)) / 1000) };
+      }
+      if (openEntries(q).length >= Math.min(lane.maxEntries, MAX_ENTRIES_CAP)) return { ok: false, reason: 'full' };
+      let id = input.id || (input.msgId ? 'm_' + input.msgId : genId());
+      if (q.entries.some(function (e) { return e.id === id; })) id = genId();
+      const entry = { id: id.slice(0, 80), user: user, text: cleanText(text, MAX_TEXT), joinedAt: now, status: 'open', doneAt: null,
+        src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: '', held: true, started: false,
+        prov: lane.type, pid: pid };
+      if (audio) entry.audio = audio;
       q.entries.push(entry);
       return { ok: true, action: 'added', entry: entry };
     }
@@ -1765,7 +1942,11 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       findLane: findLane, newLaneId: laneId, routeCommand: routeCommand, commandArg: commandArg, checkLaneCommand: checkLaneCommand, addLane: addLane, updateLane: updateLane, removeLane: removeLane,
       parseVideoId: parseVideoId, songVideoId: songVideoId, thumbUrl: thumbUrl, sanitizeQueues: sanitizeQueues, sanitizePlaystate: sanitizePlaystate, markStarted: markStarted, setHeld: setHeld, addVideo: addVideo,
       // v3.2 songs
-      addSong: addSong, splitSong: splitSong, laneType: laneType
+      addSong: addSong, splitSong: splitSong, laneType: laneType, laneDefaults: typeDefaults,
+      // v3.3 music provider lanes
+      MUSIC_TYPES: MUSIC_TYPES, isMusic: isMusic, addTrack: addTrack, detectProvider: detectProvider, parseSpotifyId: parseSpotifyId,
+      parseSoundcloudPath: parseSoundcloudPath, spotifyEmbedUrl: spotifyEmbedUrl, soundcloudEmbedUrl: soundcloudEmbedUrl,
+      jamendoAudioUrl: jamendoAudioUrl, sanitizeJamendoTrack: sanitizeJamendoTrack, jamendoSearchUrl: jamendoSearchUrl
     };
   })();
   Core.CONST = Object.freeze({ MAX_TEXT: MAX_TEXT, MAX_ENTRIES_CAP: MAX_ENTRIES_CAP, MAX_LANES: MAX_LANES, DEFAULT_LANE_ID: DEFAULT_LANE_ID, SCHEMA: SCHEMA, DRAW_MAX_WINNERS: DRAW_MAX_WINNERS, DRAW_USERS_KEEP: DRAW_USERS_KEEP });
@@ -2878,7 +3059,7 @@ root.KickRelay = Object.freeze({
   const LOOKUP_TIMEOUT_MS = 15000;
   const NO_MSG_WARN_MS = 90000;     // subscribed but silent this long -> warn
   const README_KEY_URL = 'README.md#kick-chat-key-when-it-rotates';
-  const APP_VERSION = '3.2.0';
+  const APP_VERSION = '3.3.0';
   const YT_SETTLE_MS = 2500;        // an admin page waits this long for an overlay player to announce itself before it may play
   const YT_API_TIMEOUT_MS = 20000;  // the YouTube IFrame API script must load within this
   const KEY_FETCH_TIMEOUT_MS = 10000; // optional key worker request
@@ -3524,7 +3705,7 @@ root.KickRelay = Object.freeze({
         mutate(function (s) {
           const merged = Object.assign({}, s.settings);
           ['overlayCount', 'theme', 'key', 'roomId', 'channel',
-            'keyUrl', 'modCommands', 'drawCount', 'drawExclude', 'bannerSecs', 'nowCmd', 'nowSecs', 'chatSource', 'relayUrl', 'replies', 'replyTpl', 'replyClosed'].forEach(function (k) {
+            'keyUrl', 'modCommands', 'drawCount', 'drawExclude', 'bannerSecs', 'nowCmd', 'nowSecs', 'jamendoId', 'chatSource', 'relayUrl', 'replies', 'replyTpl', 'replyClosed'].forEach(function (k) {
             if (Object.prototype.hasOwnProperty.call(patch, k)) merged[k] = patch[k];
           });
           // mod commands cannot be on while any lane command is a mod command word
@@ -3657,6 +3838,7 @@ root.KickRelay = Object.freeze({
     const routed = Core.routeCommand(S.settings, ev.text);
     if (!routed) return;
     const laneId = routed.lane.id;
+    if (routed.lane.type === 'jamendo') { onJamendoRequest(routed, ev, msgId, replying); return; }
     // mutate() = load the saved queues, run this function, save them again and redraw. addEntry() applies the lane's rules
     // (limits, cooldown, cleaning the text) and tells us what happened in r.
     const r = mutate(function () {
@@ -3668,6 +3850,41 @@ root.KickRelay = Object.freeze({
     if (r.ok) queueReply(Object.assign({ kind: r.action === 'added' ? 'joined' : 'already', user: r.entry.user, text: r.entry.text }, laneInfo(ln)));
     else if (r.reason === 'closed' && S.settings.replyClosed) queueReply(Object.assign({ kind: 'closed', user: Core.cleanUser(ev.user) }, laneInfo(ln)));
     // anything else (an id that is not a video id, caps, full) is ignored silently
+  }
+
+  /* ---------- Jamendo lane: search words -> Jamendo API (the streamer's OWN key) -> queue the top result, held for approval ----------
+   * Order, so the API is only called when the request could actually be queued: (1) a dry run of the lane's rules on a COPY of the
+   * queue (limit, cooldown, closed, full); (2) claim the chat message id so only ONE listening page does the lookup; (3) one
+   * GET to api.jamendo.com with the key and the words encoded; (4) the answer is reduced by Core.sanitizeJamendoTrack (id digits,
+   * text cleaned, audio address only from Jamendo's audio host) before anything is stored. No key = nothing happens (a notice). */
+  let jamFetch = function (url) {
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(function () { ctl.abort(); }, 8000) : null;
+    return fetch(url, { credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', headers: { Accept: 'application/json' }, signal: ctl ? ctl.signal : undefined })
+      .then(function (r) { if (timer) clearTimeout(timer); if (!r.ok) throw new Error('http ' + r.status); return r.json(); });
+  };
+  let jamBusy = 0;
+  function onJamendoRequest(routed, ev, msgId, replying) {
+    const ln = laneById(routed.lane.id);
+    if (!ln || !ln.open) return;
+    const key = S.settings.jamendoId;
+    if (!key) { setNotice('jam', 'warn', 'The Jamendo lane needs your own free Jamendo client_id: paste it in Settings (devportal.jamendo.com).'); return; }
+    const url = Core.jamendoSearchUrl(key, routed.rest);
+    if (!url || jamBusy >= 3) return;
+    const dry = Core.sanitizeQueue(JSON.parse(JSON.stringify(Q(ln.id))));
+    const probe = Core.addTrack(dry, ln, { user: ev.user, track: { id: '1', name: 'x', audio: 'https://prod-1.storage.jamendo.com/?trackid=1' } }, Date.now());
+    if (!probe.ok) return;
+    const first = mutate(function () { return msgId ? Core.markSeen(Q(ln.id), msgId) : true; });
+    if (!first) return;
+    jamBusy++;
+    jamFetch(url).then(function (j) {
+      const res = j && Array.isArray(j.results) ? j.results[0] : null;
+      const track = Core.sanitizeJamendoTrack(res);
+      if (!track) return;
+      const r = mutate(function () { const l2 = laneById(ln.id); return l2 ? Core.addTrack(Q(ln.id), l2, { user: ev.user, track: res, badges: ev.badges }, Date.now()) : null; });
+      if (replying && r && r.ok) queueReply(Object.assign({ kind: 'joined', user: r.entry.user, text: r.entry.text }, laneInfo(ln)));
+    }).catch(function () { /* offline, blocked or a bad key: ignore silently (the streamer sees nothing queued) */ })
+      .then(function () { jamBusy = Math.max(0, jamBusy - 1); });
   }
 
   /* ---------- v3: replies (only through Kick sign-in, only when switched on) ----------
@@ -3897,7 +4114,7 @@ root.KickRelay = Object.freeze({
   function applyUrlSettings() {
     const pick = {};
     // (keyUrl and mod are new in v2; a v1 URL without them gives the same signature as before)
-    ['channel', 'cmd', 'text', 'max', 'room', 'key', 'keyUrl', 'mod', 'sr', 'srmax', 'srcool', 'song', 'songsecs'].forEach(function (k) { if (P.has(k)) pick[k] = P.get(k); });
+    ['channel', 'cmd', 'text', 'max', 'room', 'key', 'keyUrl', 'mod', 'sr', 'srmax', 'srcool', 'song', 'songsecs', 'spotify', 'sc', 'jam'].forEach(function (k) { if (P.has(k)) pick[k] = P.get(k); });
     const sig = Object.keys(pick).length ? JSON.stringify(pick) : '';
     if (!sig || sig === S.settings.urlSig) return;
     mutate(function (s) {
@@ -3926,6 +4143,14 @@ root.KickRelay = Object.freeze({
           const ar = Core.addLane(m, Object.assign({ name: 'Songs', command: pick.sr, type: 'songs' }, sp)); if (ar.ok) m.lanes = ar.lanes;
         }
       }
+      // spotify / sc / jam: make sure a provider lane of that type exists, with that command (empty value = its default command)
+      [['spotify', 'spotify'], ['sc', 'soundcloud'], ['jam', 'jamendo']].forEach(function (pr) {
+        if (pick[pr[0]] == null) return;
+        const cmd = Core.normalizeCommand(pick[pr[0]]) || Core.defaultLane(Core.laneDefaults(pr[1])).command;
+        const have = m.lanes.find(function (l) { return l.type === pr[1]; });
+        const r = have ? Core.updateLane(m, have.id, { command: cmd }) : Core.addLane(m, { name: Core.laneDefaults(pr[1]).name, command: cmd, type: pr[1] });
+        if (r.ok) m.lanes = r.lanes;
+      });
       if (pick.room != null) { m.roomId = pick.room; m.connected = true; }
       if (pick.key != null) m.key = pick.key;
       if (pick.keyUrl != null) m.keyUrl = pick.keyUrl; // invalid (not https://) -> '' (off)
@@ -3988,6 +4213,8 @@ root.KickRelay = Object.freeze({
     box.textContent = '';
     const all = Object.assign({}, role === 'remote' ? (S.remoteNotices || {}) : {}, S.notices);
     if (ytLanes().length && !window.__chatqYt) all.ytcsp = { level: 'warn', text: 'A YouTube lane exists, but this page was loaded before it was created, so its security policy blocks the player and the thumbnails. Reload this page (and the OBS overlay).' };
+    const mu = window.__chatqMusic || {};
+    Core.MUSIC_TYPES.forEach(function (ty) { if (lanes().some(function (l) { return l.type === ty; }) && !mu[ty]) all['csp_' + ty] = { level: 'warn', text: 'A ' + ty + ' lane exists, but this page was loaded before it was created, so its security policy blocks that provider. Reload this page (and the OBS overlay).' }; });
     Object.keys(all).forEach(function (k) {
       const n = all[k]; if (!n || !n.text) return;
       const p = el('p', n.level === 'bad' ? 'bad' : n.level === 'info' ? 'info' : '', n.text);
@@ -4068,6 +4295,9 @@ root.KickRelay = Object.freeze({
     let ntag = userBox.querySelector('.tag.np');
     if (nowPlaying && !ntag) { ntag = el('span', 'tag np', 'NOW'); userBox.appendChild(ntag); }
     if (!nowPlaying && ntag) ntag.remove();
+    let ptag = userBox.querySelector('.tag.pv');
+    if (e.prov && !ptag) { ptag = el('span', 'tag pv', ''); userBox.appendChild(ptag); }
+    if (ptag) { if (e.prov) setTextIf(ptag, MUSIC_LABEL[e.prov] || e.prov); else ptag.remove(); }
     let htag = userBox.querySelector('.tag.hd');
     if (!isDone && e.held && !htag) { htag = el('span', 'tag warn hd', 'HELD'); userBox.appendChild(htag); }
     if ((isDone || !e.held) && htag) htag.remove();
@@ -4102,6 +4332,7 @@ root.KickRelay = Object.freeze({
     if (st.chatSource === 'relay' && st.relayUrl) { q.set('src', 'relay'); q.set('relay', st.relayUrl); }
     const sl = songsLane();
     if (sl) { q.set('sr', sl.command); q.set('srmax', String(sl.perViewer)); q.set('srcool', String(sl.cooldownSecs)); }
+    lanes().forEach(function (l) { if (Core.isMusic(l.type)) q.set({ spotify: 'spotify', soundcloud: 'sc', jamendo: 'jam' }[l.type], l.command); });
     if (st.nowCmd) { q.set('song', st.nowCmd); q.set('songsecs', String(st.nowSecs)); }
   }
   function overlayUrl() {
@@ -4259,14 +4490,24 @@ root.KickRelay = Object.freeze({
     songs: [['name', 'Name (shown on the overlay)', 'text'], ['command', 'Chat command', 'text'], ['maxEntries', 'Max songs in the queue', 'number'],
       ['perViewer', 'Active requests per viewer', 'number'], ['cooldownSecs', 'Cooldown between one viewer\'s requests, seconds (0 = none)', 'number'],
       ['overlay', 'Show in the all-lanes overlay', 'check'], ['open', 'Open (accepting requests)', 'check']],
+    spotify: [['name', 'Name (shown on the overlay)', 'text'], ['command', 'Chat command', 'text'], ['maxEntries', 'Max tracks in the queue', 'number'],
+      ['perViewer', 'Active requests per viewer', 'number'], ['cooldownSecs', 'Cooldown between one viewer\'s requests, seconds (0 = none)', 'number'],
+      ['playInOverlay', 'Play in the OBS overlay', 'check'], ['overlay', 'Show in the all-lanes overlay', 'check'], ['open', 'Open (accepting requests)', 'check']],
     youtube: [['name', 'Name (shown on the overlay)', 'text'], ['command', 'Chat command', 'text'], ['maxEntries', 'Max videos in the queue', 'number'],
       ['perViewer', 'Videos per viewer at a time', 'number'], ['maxPlayMins', 'Max play time per video, minutes (0 = no limit)', 'number'],
       ['hold', 'Hold videos for my approval before they play', 'check'], ['playInOverlay', 'Play in the OBS overlay (audio goes through OBS)', 'check'],
       ['overlay', 'Show in the all-lanes overlay', 'check'], ['open', 'Open (accepting requests)', 'check']]
   };
+  LANE_FIELDS.soundcloud = LANE_FIELDS.spotify; LANE_FIELDS.jamendo = LANE_FIELDS.spotify;
+  const MUSIC_LABEL = { spotify: 'Spotify', soundcloud: 'SoundCloud', jamendo: 'Jamendo' };
+  const MUSIC_NOTE = {
+    spotify: 'Viewers type the command and a Spotify track id or open.spotify.com/track link. After you approve a request, Spotify\'s own embedded player appears. FULL songs only play if you are logged into Spotify with Premium in the same browser or OBS source; otherwise Spotify plays 30-second previews. No API key. Copyright: these are other people\'s recordings; the risk of playing them on stream is yours.',
+    soundcloud: 'Viewers type the command and a soundcloud.com track link, or the short form artist/track (chat link filters often block links). After you approve, SoundCloud\'s own widget plays it. No API key. Copyright: these are other people\'s recordings; the risk of playing them on stream is yours. Some tracks block embedding.',
+    jamendo: 'STREAM-SAFE lane. Viewers type the command and search words; ChatQ looks them up on Jamendo with YOUR free client_id (Settings) and queues the top result; after you approve it plays Jamendo\'s audio stream. Jamendo\'s free streaming is for personal use: to play it to an audience you need a Jamendo Licensing plan that covers streaming (https://licensing.jamendo.com/en/legal/termsofuse). Check the track\'s license.'
+  };
   function buildLaneEditor(l) {
     const ed = el('div', 'laneed'); ed.dataset.lane = l.id;
-    ed.appendChild(el('h4', '', l.type === 'youtube' ? 'YouTube lane' : l.type === 'songs' ? 'Song request lane' : 'Text lane'));
+    ed.appendChild(el('h4', '', Core.isMusic(l.type) ? MUSIC_LABEL[l.type] + ' lane (needs your approval)' : l.type === 'youtube' ? 'YouTube lane' : l.type === 'songs' ? 'Song request lane' : 'Text lane'));
     const grid = el('div', 'grid');
     LANE_FIELDS[l.type].forEach(function (f) {
       const box = el('div', f[2] === 'check' ? 'field check' : 'field');
@@ -4278,6 +4519,7 @@ root.KickRelay = Object.freeze({
       grid.appendChild(box);
     });
     ed.appendChild(grid);
+    if (Core.isMusic(l.type)) ed.appendChild(el('p', 'safety', MUSIC_NOTE[l.type]));
     if (l.type === 'songs') ed.appendChild(el('p', 'safety', 'Viewers type ' + l.command + ' artist - title. Nothing plays by itself: you play the song and press Done. If the text is a YouTube video code it shows the thumbnail (or goes to your YouTube lane, where you can hold it for approval). You are responsible for what you play on stream (copyright).'));
     if (l.type === 'youtube') ed.appendChild(el('p', 'safety', 'Viewers send the videos; you are responsible for what plays on your stream. "Hold videos for my approval" lets you check each request first. Viewers type ' + l.command + ' and the 11-character code from the video\'s address.'));
     const del = el('button', 'btn small danger', 'Delete lane'); del.type = 'button'; del.id = 'laneDel_' + l.id; del.dataset.del = l.id;
@@ -4325,20 +4567,23 @@ root.KickRelay = Object.freeze({
     $('cmdHint').textContent = yt
       ? (lane.open ? 'Open. ' : 'Closed: new requests are ignored. ') + 'Viewers type ' + lane.command + ' and the 11-character code from the video\'s address (or paste the link). ' +
         lane.perViewer + ' per viewer, up to ' + lane.maxEntries + ' in the queue.' + (lane.hold ? ' Videos wait for your approval (' + heldN + ' waiting).' : '')
+      : Core.isMusic(lane.type)
+        ? (lane.open ? 'Open. ' : 'Closed: new requests are ignored. ') + 'Viewers type ' + lane.command + (lane.type === 'jamendo' ? ' and search words' : lane.type === 'spotify' ? ' and a Spotify track id or link' : ' and a SoundCloud link or artist/track') +
+          '. Every request waits for your Approve (' + heldN + ' waiting); nothing is embedded or played before that.'
       : lane.type === 'songs'
         ? (lane.open ? 'Open. ' : 'Closed: new requests are ignored. ') + 'Viewers type ' + lane.command + ' artist - title. ' + lane.perViewer + ' active request' + (lane.perViewer === 1 ? '' : 's') +
           ' per viewer, ' + (lane.cooldownSecs ? lane.cooldownSecs + ' s cooldown' : 'no cooldown') + '. Play the song, then press Done.'
       : (lane.open ? 'Open. ' : 'Closed: new joins are ignored. ') + 'Viewers type ' + lane.command +
         (lane.textMode ? ' plus anything (or just ' + lane.command + ')' : '') + ' in chat to join. One spot per viewer.';
     $('cmdShow2').textContent = lane.command;
-    $('addText').placeholder = yt ? 'Video id or link' : lane.type === 'songs' ? 'artist - title' : 'Text (optional)';
+    $('addText').placeholder = yt ? 'Video id or link' : lane.type === 'songs' ? 'artist - title' : lane.type === 'spotify' ? 'Spotify track id or link' : lane.type === 'soundcloud' ? 'artist/track or link' : lane.type === 'jamendo' ? '(type chat requests; adding by hand is not supported)' : 'Text (optional)';
     $('emptyMsg').textContent = yt ? 'No videos queued yet.' : lane.type === 'songs' ? 'No song requests yet.' : 'No one in the queue yet.';
     renderTabs();
     renderKeyed($('list'), open, buildRow, function (li, e, i) { updateRow(li, e, i, false); }, false);
     renderKeyed($('doneList'), done, buildRow, function (li, e, i) { updateRow(li, e, i, true); }, false);
     // settings (don't clobber a field the user is typing in)
     const fields = { setRows: String(st.overlayCount), setTheme: st.theme, setRoom: st.roomId, setKey: st.key,
-      setKeyUrl: st.keyUrl, setDrawCount: String(st.drawCount), setBannerSecs: String(st.bannerSecs), setNowCmd: st.nowCmd, setNowSecs: String(st.nowSecs) };
+      setKeyUrl: st.keyUrl, setDrawCount: String(st.drawCount), setBannerSecs: String(st.bannerSecs), setNowCmd: st.nowCmd, setNowSecs: String(st.nowSecs), setJamId: st.jamendoId };
     Object.keys(fields).forEach(function (id) { const n = $(id); if (document.activeElement !== n) n.value = fields[id]; });
     $('setMod').checked = st.modCommands;
     $('setDrawExclude').checked = st.drawExclude;
@@ -4422,6 +4667,7 @@ root.KickRelay = Object.freeze({
     n.now = el('div', 'ov-now');
     n.pl.appendChild(n.stage); n.pl.appendChild(n.now);
     n.sec.appendChild(n.pl);
+    n.music = el('div', 'ov-music'); n.sec.appendChild(n.music); // the Spotify / SoundCloud / Jamendo player is mounted here (syncMusic)
     n.list = el('ol', 'ov-list'); n.more = el('div', 'ov-more'); n.more.hidden = true;
     n.sec.appendChild(n.list); n.sec.appendChild(n.more);
     n.click.addEventListener('click', function () { act({ op: 'yt', lane: l.id, a: 'start' }); });
@@ -4439,7 +4685,8 @@ root.KickRelay = Object.freeze({
       if (box.children[i] !== n.sec) box.insertBefore(n.sec, box.children[i] || null);
       const q = Q(l.id);
       const yt = l.type === 'youtube';
-      const open = Core.openEntries(q);
+      // a request still waiting for the streamer's approval is never shown on stream (music provider lanes always wait)
+      const open = Core.openEntries(q).filter(function (e) { return !(e.held && Core.isMusic(l.type)); });
       const shown = open.slice(0, rows);
       const ps = yt ? playerStatus(l.id) : null;
       const hosting = yt && !!ctrls[l.id];
@@ -4492,6 +4739,82 @@ root.KickRelay = Object.freeze({
   }
 
   /* =====================================================================
+   * MUSIC PROVIDER PLAYER (Spotify / SoundCloud embeds, Jamendo audio)
+   * The player shows ONLY the first request that the streamer has APPROVED (entry.held === false). This check is made here, in the
+   * player path, every time it draws, and not only when a request is created: an unapproved request can never reach an <iframe> or an
+   * <audio>, whatever the saved data or the lane settings say. Embed addresses are built by core.js from validated ids only; here
+   * they are assigned with the .src property (never as HTML). There is no auto-advance for the two embeds (they do not tell us when
+   * a song ends): press Done. Jamendo audio does auto-advance when the track ends.
+   * Where it plays: the OBS overlay (player=1 or the lane's "Play in the OBS overlay") or, on the normal page, "Play in this browser".
+   * ===================================================================== */
+  const mstages = new Map();   // laneId -> { box, slot, info, curId, kind, h, btn }
+  function musicLocal() { const v = Store.get('musiclocal'); return v && typeof v === 'object' ? v : {}; }
+  function wantMusic(l) {
+    if (role === 'overlay') return overlayLanes().some(function (x) { return x.id === l.id; }) && (P.get('player') === '1' || l.playInOverlay === true);
+    if (role === 'admin') return musicLocal()[l.id] === true;
+    return false;
+  }
+  function buildMusicStage(l, chrome) {
+    const m = { box: el('section', chrome ? 'panel mstage' : 'mstage'), curId: '', kind: '' };
+    if (chrome) {
+      m.h = el('h2', '', ''); m.h.style.cssText = 'margin:0 0 .4em;font-size:1.1rem';
+      m.btn = el('button', 'btn small', 'Play in this browser'); m.btn.type = 'button';
+      m.btn.addEventListener('click', function () { const v = musicLocal(); if (v[l.id]) delete v[l.id]; else v[l.id] = true; Store.set('musiclocal', v); render(); });
+      m.box.appendChild(m.h); m.box.appendChild(m.btn);
+    }
+    m.info = el('div', 'hint'); m.slot = el('div', 'mslot');
+    m.box.appendChild(m.info); m.box.appendChild(m.slot);
+    return m;
+  }
+  function frameFor(url, h, title) {
+    const f = document.createElement('iframe');
+    f.src = url; f.width = '100%'; f.height = String(h); f.title = title; f.style.border = '0';
+    f.setAttribute('allow', 'autoplay; encrypted-media'); f.referrerPolicy = 'strict-origin-when-cross-origin';
+    return f;
+  }
+  function syncMusic() {
+    if (role !== 'admin' && role !== 'overlay') return;
+    const chrome = role === 'admin';
+    const host = $('musicPlayers');
+    let idx = 0;
+    lanes().forEach(function (l) {
+      if (!Core.isMusic(l.type)) return;
+      let m = mstages.get(l.id);
+      if (!m) { m = buildMusicStage(l, chrome); mstages.set(l.id, m); }
+      if (chrome) { if (host.children[idx] !== m.box) host.insertBefore(m.box, host.children[idx] || null); idx++; }
+      else { const n = ovSecs.get(l.id); if (!n) { m.curId = ''; m.slot.textContent = ''; return; } if (m.box.parentNode !== n.music) n.music.appendChild(m.box); }
+      const playing = wantMusic(l);
+      const open = Core.openEntries(Q(l.id));
+      const cur = playing ? open.find(function (e) { return !e.held && e.prov === l.type && !!e.pid; }) || null : null; // THE approval gate
+      const waiting = open.filter(function (e) { return e.held; }).length;
+      if (chrome) { setTextIf(m.h, 'Player: ' + l.name); setTextIf(m.btn, playing ? 'Stop playing here' : 'Play in this browser'); }
+      setTextIf(m.info, cur ? 'Now playing: ' + cur.user + ' - ' + cur.text
+        : !chrome ? '' : !playing ? 'Not playing in this browser. Use the button, or turn on "Play in the OBS overlay" for this lane and use an overlay URL with player=1.'
+        : waiting ? waiting + ' request' + (waiting === 1 ? '' : 's') + ' waiting for your approval (press Approve in the list).' : 'Nothing approved yet.');
+      const key = cur ? cur.id : '';
+      if (key === m.curId) return;
+      m.curId = key; m.slot.textContent = '';
+      if (!cur) return;
+      if (cur.prov === 'spotify') { const u = Core.spotifyEmbedUrl(cur.pid); if (u) m.slot.appendChild(frameFor(u, 152, 'Spotify player')); }
+      else if (cur.prov === 'soundcloud') { const u = Core.soundcloudEmbedUrl(cur.pid); if (u) m.slot.appendChild(frameFor(u, 166, 'SoundCloud player')); }
+      else if (cur.prov === 'jamendo') {
+        const u = Core.jamendoAudioUrl(cur.audio);
+        if (u) {
+          const au = document.createElement('audio');
+          au.controls = true; au.preload = 'auto'; au.style.width = '100%';
+          const id = cur.id;
+          au.addEventListener('ended', function () { mutate(function () { Core.markDone(Q(l.id), id, Date.now()); }); });
+          au.addEventListener('error', function () { mutate(function () { Core.markDone(Q(l.id), id, Date.now(), 1); }); });
+          au.src = u;
+          m.slot.appendChild(au);
+          const p = au.play(); if (p && typeof p.catch === 'function') p.catch(function () { setTextIf(m.info, 'Press play: this browser blocks sound until you click.'); });
+        }
+      }
+    });
+    mstages.forEach(function (m, id) { const l = laneById(id); if (!l || !Core.isMusic(l.type)) { mstages.delete(id); m.box.remove(); } });
+  }
+
+  /* =====================================================================
    * NOW PLAYING CARD (OBS Browser Source: ?view=nowplaying)
    * Shows the first open entry of ONE lane as "now playing" and the next 3 as "up next". Nothing here is special:
    * it reads the same saved queue as every other page, so when you press Done in the OBS dock the card moves on.
@@ -4517,6 +4840,8 @@ root.KickRelay = Object.freeze({
   // The title/artist line for an entry. A video-id request has no title (we never look titles up: no API), so show the id.
   function songLines(e) {
     if (e.vid && e.text === e.vid) return { title: 'YouTube video ' + e.vid, artist: '' };
+    if (e.prov === 'spotify') return { title: 'Spotify track', artist: '' }; // no title lookup (no API): the embed itself shows the song
+    if (e.prov === 'soundcloud' && e.pid) { const pp = e.pid.split('/'); return { title: pp[1].replace(/[-_]+/g, ' '), artist: pp[0].replace(/[-_]+/g, ' ') }; }
     const sp = Core.splitSong(e.text);
     return { title: sp.title || '(no title)', artist: sp.artist };
   }
@@ -4817,7 +5142,7 @@ root.KickRelay = Object.freeze({
       renderQueued = false;
       applyTheme();
       if (role === 'overlay') renderOverlay(); else if (role === 'nowplaying') renderNowPlaying(); else if (role === 'admin' || role === 'remote') renderAdmin();
-      if (isHost) { ensurePlayers(); syncPlayers(); }
+      if (isHost) { ensurePlayers(); syncPlayers(); syncMusic(); }
     });
   }
 
@@ -4868,8 +5193,9 @@ root.KickRelay = Object.freeze({
     $('laneAddForm').addEventListener('submit', function (e) {
       e.preventDefault();
       const type = Core.laneType($('laneAddType').value);
-      const name = $('laneAddName').value.trim() || (type === 'youtube' ? 'YouTube' : type === 'songs' ? 'Songs' : 'Lane');
-      const cmd = $('laneAddCmd').value.trim() || (type === 'youtube' ? '!yt' : type === 'songs' ? '!sr' : '');
+      const dflt = Core.laneDefaults(type);
+      const name = $('laneAddName').value.trim() || (type === 'text' ? 'Lane' : dflt.name);
+      const cmd = $('laneAddCmd').value.trim() || (type === 'text' ? '' : dflt.command);
       const err = Core.checkLaneCommand(S.settings, cmd);
       $('laneAddErr').textContent = err;
       if (err || lanes().length >= Core.MAX_LANES) { if (!err) $('laneAddErr').textContent = 'At most ' + Core.MAX_LANES + ' lanes.'; return; }
@@ -4879,7 +5205,7 @@ root.KickRelay = Object.freeze({
       if (role !== 'remote' && laneById(id)) selLane = id;
       render();
     });
-    $('laneAddType').addEventListener('change', function () { $('laneAddCmd').placeholder = { youtube: '!yt', songs: '!sr' }[$('laneAddType').value] || '!command'; });
+    $('laneAddType').addEventListener('change', function () { $('laneAddCmd').placeholder = { youtube: '!yt', songs: '!sr', spotify: '!spotify', soundcloud: '!sc', jamendo: '!jam' }[$('laneAddType').value] || '!command'; });
     $('laneEditors').addEventListener('change', function (e) {
       const inp = e.target.closest('input[data-f]'); const ed = e.target.closest('.laneed'); if (!inp || !ed) return;
       const patch = {}; patch[inp.dataset.f] = inp.type === 'checkbox' ? inp.checked : inp.value;
@@ -4931,6 +5257,11 @@ root.KickRelay = Object.freeze({
       if (v && Core.checkLaneCommand(Object.assign({}, S.settings, { nowCmd: '' }), v)) { $('setNowErr').textContent = Core.checkLaneCommand(Object.assign({}, S.settings, { nowCmd: '' }), v); return; }
       $('setNowErr').textContent = '';
       act({ op: 'settings', patch: { nowCmd: v } });
+    });
+    $('setJamId').addEventListener('change', function (e) {
+      const v = e.target.value.trim();
+      $('setJamErr').textContent = v && !/^[A-Za-z0-9]{4,40}$/.test(v) ? 'A Jamendo client_id is letters and digits only.' : '';
+      if (!$('setJamErr').textContent) { act({ op: 'settings', patch: { jamendoId: v } }); setNotice('jam', null); }
     });
     $('setNowSecs').addEventListener('change', function (e) { act({ op: 'settings', patch: { nowSecs: e.target.value } }); });
     $('setBannerSecs').addEventListener('change', function (e) { act({ op: 'settings', patch: { bannerSecs: e.target.value } }); });
@@ -5301,8 +5632,10 @@ root.KickRelay = Object.freeze({
       const o = window.__chatqKeyOrigins || [];
       const x = window.__chatqConnectExtra || [];
       const yt = window.__chatqYt === true;
-      const want = "default-src 'none'; script-src 'unsafe-inline'" + (yt ? ' https://www.youtube.com' : '') + "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (x.length ? ' ' + x.join(' ') : '') +
-        (yt ? '; frame-src https://www.youtube-nocookie.com https://www.youtube.com' : '') + '; img-src data:' + (window.__chatqImg === true ? ' https://i.ytimg.com' : '') + "; base-uri 'none'; form-action 'none'";
+      const mu = window.__chatqMusic || {};
+      const fr = (yt ? ['https://www.youtube-nocookie.com', 'https://www.youtube.com'] : []).concat(mu.spotify ? ['https://open.spotify.com'] : [], mu.soundcloud ? ['https://w.soundcloud.com'] : []);
+      const want = "default-src 'none'; script-src 'unsafe-inline'" + (yt ? ' https://www.youtube.com' : '') + "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (x.length ? ' ' + x.join(' ') : '') + (mu.jamendo ? ' https://api.jamendo.com' : '') +
+        (fr.length ? '; frame-src ' + fr.join(' ') : '') + '; img-src data:' + (window.__chatqImg === true ? ' https://i.ytimg.com' : '') + (mu.jamendo ? '; media-src https://prod-1.storage.jamendo.com' : '') + "; base-uri 'none'; form-action 'none'";
       const relayOk = x.slice(o.length).every(function (v) { return /^(https:\/\/|wss:\/\/|(http|ws):\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$)[^/\s;]+$/.test(v) || /^(http|ws):\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(v); });
       return eq([metas.length, metas[0] && metas[0].content, o.every(function (v) { return /^https:\/\/[^/\s;]+$/.test(v); }), relayOk], [1, want, true, true]);
     });
@@ -5474,6 +5807,8 @@ root.KickRelay = Object.freeze({
     window.__chatqTest = {
       feed: function (user, text, badges) { onChat({ type: 'message', platform: 'kick', via: 'test', user: user, text: text, id: 't' + (++n), ts: Date.now(), badges: badges || [] }); },
       reconnect: function () { syncConnection(true); },
+      setJamendoFetch: function (fn) { jamFetch = fn; }, // tests only: the real Jamendo is never contacted
+      musicStage: function (id) { const m = mstages.get(id); return m ? { cur: m.curId, kind: m.kind } : null; },
       frames: function () { return Object.keys(adapters).map(function (id) { return adapters[id].frame; }); },
       ctl: function (id) { return ctrls[id] || null; },
       lanes: function () { return JSON.parse(JSON.stringify(lanes())); },

@@ -42,7 +42,7 @@ test('browser client KICK_CONFIG agrees with relay/src/kick.js and the mock', ()
 });
 
 test('no real hostnames, ids or secrets: only Kick/Pusher hosts, the three YouTube lane hosts, loopback and placeholders', () => {
-  const ALLOWED = /^([a-z]|id\.kick\.com|api\.kick\.com|kick\.com|ws-us2\.pusher\.com|(www\.|m\.|music\.)?youtube\.com|youtu\.be|www\.youtube-nocookie\.com|i\.ytimg\.com|127\.0\.0\.1|localhost|hub\.internal|mock\.local|relay\.test|[a-z0-9.-]*\.?example(\.invalid)?|[a-z0-9.-]+\.example(\.[a-z]+)?|[a-z0-9.-]*example[a-z0-9.-]*\.workers\.dev|dash\.cloudflare\.com|developers\.cloudflare\.com|docs\.kick\.com|nodejs\.org|github\.com|kick\.com\/settings)$/;
+  const ALLOWED = /^([a-z]|id\.kick\.com|api\.kick\.com|kick\.com|ws-us2\.pusher\.com|(www\.|m\.|music\.)?youtube\.com|youtu\.be|www\.youtube-nocookie\.com|i\.ytimg\.com|127\.0\.0\.1|localhost|hub\.internal|mock\.local|relay\.test|[a-z0-9.-]*\.?example(\.invalid)?|[a-z0-9.-]+\.example(\.[a-z]+)?|[a-z0-9.-]*example[a-z0-9.-]*\.workers\.dev|open\.spotify\.com|w\.soundcloud\.com|(www\.)?soundcloud\.com|api\.jamendo\.com|prod-1\.storage\.jamendo\.com|licensing\.jamendo\.com|devportal\.jamendo\.com|dash\.cloudflare\.com|developers\.cloudflare\.com|docs\.kick\.com|nodejs\.org|github\.com|kick\.com\/settings)$/;
   const scan = ['relay/src', 'relay/wrangler.toml', 'app/src', 'mock-kick'];
   const list = scan.flatMap((p) => (statSync(join(ROOT, p)).isDirectory() ? files(p) : [p]));
   const bad = [];

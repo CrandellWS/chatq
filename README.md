@@ -218,6 +218,35 @@ it never changes the queue and never posts in chat. A request held for your appr
 the streamer, not on ChatQ or the viewer who asked. Some YouTube videos also cannot be embedded. Only play what you have the
 right to play.
 
+## Music provider lanes (Spotify, SoundCloud, Jamendo)
+
+Three more lane types (add them under *Lanes*): **Spotify** (`!spotify`), **SoundCloud** (`!sc`) and **Jamendo** (`!jam`). Commands are
+configurable, and `!sr` is smart: it sends a request to the matching provider lane when the text is a Spotify track id or link, a
+soundcloud.com link, `soundcloud artist/track`, or `jamendo <words>` (and a YouTube id or link to the YouTube lane), but only if you have such a
+lane. A bare `artist/track` is not guessed in `!sr` (a band like AC/DC is a band), but `!sc artist/track` works. URL parameters
+`?spotify=!spotify&sc=!sc&jam=!jam` create the lanes (the OBS URLs ChatQ shows already include them).
+
+**Every provider request waits for your Approve.** This is enforced where the player is drawn, not only when a request arrives: an unapproved
+request is never embedded, never played and never listed on the stream overlay. The embed/player shows the first approved request of the lane
+in the OBS overlay (`player=1`, or the lane's *Play in the OBS overlay*) or on the page (*Play in this browser*). Spotify and SoundCloud do not
+tell ChatQ when a song ends, so press **Done** to move on; Jamendo audio advances by itself. No provider needs an API key from you except Jamendo.
+
+- **Spotify:** viewers send a 22-character track id or an `open.spotify.com/track/<id>` link (validated strictly, tracking parameters dropped).
+  ChatQ shows Spotify's official embed (`open.spotify.com/embed/track/<id>`). **Full songs play only if you are logged into Spotify with Premium
+  in that same browser or OBS source; otherwise Spotify plays 30-second previews.** No key, no title lookup.
+- **SoundCloud:** a soundcloud.com track link, or the short form `artist/track` (chat link filters often block links). Only two-part track
+  addresses are accepted (not playlists, profiles or site pages). Shown in SoundCloud's own widget (`w.soundcloud.com/player`). Some tracks block embedding.
+- **Jamendo ("stream-safe" lane):** you paste **your own** free Jamendo `client_id` (from devportal.jamendo.com) in *Settings*. It is stored in this
+  browser only: never in a URL, never exported, never in the code. `!jam <search words>` asks the Jamendo API for the top result, queues it (held)
+  and, once approved, plays Jamendo's audio stream. **License:** Jamendo's free streaming is for personal use; playing it to an audience needs a Jamendo
+  Licensing plan that covers streaming ([terms](https://licensing.jamendo.com/en/legal/termsofuse)). Check the track's license. Because the key is
+  in the browser that listens to chat, enter it in the OBS dock/page of the same browser as the overlay that hears chat.
+- **CSP:** each lane type adds only its own hosts, and only when such a lane exists: Spotify `frame-src https://open.spotify.com`; SoundCloud
+  `frame-src https://w.soundcloud.com`; Jamendo `connect-src https://api.jamendo.com` and `media-src https://prod-1.storage.jamendo.com` (the audio host
+  Jamendo documents; if Jamendo serves audio from another host the track errors and is skipped). A page open before you add a lane asks you to reload.
+- **Copyright:** Spotify and SoundCloud tracks are other people's recordings. Playing them on a live stream can break copyright rules, and the
+  risk falls on you, the streamer. Only play what you have the right to play.
+
 ## The honest token statement
 
 With sign-in, your Kick tokens are stored **in your browser only** (localStorage
