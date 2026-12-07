@@ -15,7 +15,7 @@
   const PUSHER_QUERY = '?protocol=7&client=js&version=8.4.0-rc2&flash=false';
   const LOOKUP_TIMEOUT_MS = 15000;
   const NO_MSG_WARN_MS = 90000;     // subscribed but silent this long -> warn
-  const README_KEY_URL = 'README.md#kick-chat-key-when-it-rotates';
+  const README_KEY_URL = 'https://github.com/CrandellWS/chatq#kick-chat-key-when-it-rotates';
   const APP_VERSION = '3.3.0';
   const YT_SETTLE_MS = 2500;        // an admin page waits this long for an overlay player to announce itself before it may play
   const YT_API_TIMEOUT_MS = 20000;  // the YouTube IFrame API script must load within this

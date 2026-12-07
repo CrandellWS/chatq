@@ -161,7 +161,7 @@ test('prepublish: no Kick chat key configured shows a one-line setup hint with a
   await page.goto(`${web.url}/index.html?test=1&admin=true&channel=somechannel`);
   await page.waitFor("!!window.__chatqTest");
   await page.waitFor("/Setup needed.*chat key/.test(document.getElementById('notice').textContent)");
-  assert.equal(await page.eval("document.querySelectorAll('#notice a[href*=\"README.md#kick-chat-key\"]').length > 0"), true);
+  assert.equal(await page.eval("document.querySelectorAll('#notice a[href*=\"github.com/CrandellWS/chatq#kick-chat-key\"]').length > 0"), true);
   await page.close();
 });
 
