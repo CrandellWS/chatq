@@ -55,6 +55,7 @@ footer{margin-top:2.5em;color:var(--muted);font-size:.9rem}
   <li><a href="#flow">1. How chat flows</a></li>
   <li><a href="#files">2. What each file does</a></li>
   <li><a href="#exercises">3. Change it yourself</a></li>
+  <li><a href="#providers">Music provider lanes</a></li>
   <li><a href="#fork">4. Fork it, get a free link</a></li>
   <li><a href="#ai">5. AI prompts that work</a></li>
   <li><a href="#rules">6. Safety rules</a></li>
@@ -129,6 +130,23 @@ footer{margin-top:2.5em;color:var(--muted);font-size:.9rem}
 <p><b>What you learned:</b> a "lane type" is a name plus a few rules. The checks will tell you if you broke anything: from the <code>relay</code> folder run <code>npm ci</code> once, then <code>npm test</code>.</p>
 </div>
 
+<h2 id="providers">Bonus: how a music provider lane works</h2>
+<p>Besides <code>!sr</code>, ChatQ has three "provider" lanes. Each is the same idea as the song lane with one extra step: turn what the viewer typed into something one specific service can play, and only after you approve it.</p>
+<ol class="flow">
+  <li><b>Detect or route</b>A lane has its own command (<code>!spotify</code>, <code>!sc</code>, <code>!jam</code>). <code>!sr</code> is smart: <code>routeCommand()</code> in <code>core.js</code> calls <code>detectProvider()</code>, which looks for a Spotify link or id, a SoundCloud link, or the words "soundcloud artist/track" or "jamendo ...", and hands the request to that lane if you have one.</li>
+  <li><b>Validate strictly</b>The text is reduced to a tiny checked value: <code>parseSpotifyId()</code> (22 letters and digits, or an open.spotify.com/track link), <code>parseSoundcloudPath()</code> (two safe name pieces, "artist/track"). Anything else is ignored. Chat text is never pasted into an address.</li>
+  <li><b>Hold for approval</b>The request is saved with <code>held: true</code>. It does not show on the stream overlay and no player exists for it.</li>
+  <li><b>Play after Approve</b>When you press Approve, <code>syncMusic()</code> in <code>app.js</code> builds the official embed (Spotify, SoundCloud) from the checked value, or an audio player for Jamendo. The check <code>!e.held</code> is made there every time, not only when the request arrives.</li>
+</ol>
+<p><b>Jamendo is the odd one out:</b> viewers type search words, so ChatQ asks Jamendo's API for the top result. That needs a key, and ChatQ never ships one: you paste <b>your own</b> free client_id (from devportal.jamendo.com) in Settings. It stays in your browser. <code>onJamendoRequest()</code> shows the whole trip: check the rules first, claim the message so only one page asks, fetch, then clean every field of the answer (<code>sanitizeJamendoTrack()</code>) and accept audio only from Jamendo's audio host.</p>
+<div class="box warn"><b>Copyright, per provider.</b>
+<ul>
+<li><b>Spotify:</b> full songs play only if you are logged into Spotify with Premium in that browser or OBS source; otherwise you hear 30-second previews. Playing other people's recordings on a live stream can still break copyright rules, and the risk is yours.</li>
+<li><b>SoundCloud:</b> the same. Some tracks block embedding. Chat link filters may block links, so the short form <code>!sc artist/track</code> works too.</li>
+<li><b>Jamendo:</b> labelled stream-safe, but only with the right license: Jamendo's free streaming is for personal use, and playing it to an audience needs a Jamendo Licensing plan that covers streaming. Read <a href="https://licensing.jamendo.com/en/legal/termsofuse">Jamendo's terms</a> and check each track.</li>
+</ul></div>
+<p>Want to add a provider of your own? It is the three exercise-3 steps, plus one parser in <code>core.js</code> that returns a checked value or nothing, one line in <code>addTrack()</code>, and a branch in <code>syncMusic()</code>. If the service needs a new web address, the page's security policy must name it (in the bootstrap script of <code>index.template.html</code>), which is on purpose: you decide which hosts the page may talk to.</p>
+
 <h2 id="fork">4. Fork it and get a free GitHub Pages link</h2>
 <p>A "fork" is your own copy of someone's project. A "Pages" link is a free web address GitHub gives your copy, so you can paste it straight into OBS. Everything below is free.</p>
 <ol class="steps">
@@ -183,7 +201,7 @@ Reply with a list of problems and the exact line for each, or say "none found".<
   <li><b>Chat is untrusted.</b> Any viewer can type anything, including something that looks like code. ChatQ only ever puts chat text on the page with <code>textContent</code> (plain text), never as HTML. Keep it that way.</li>
   <li><b>The streamer approves before anything plays.</b> ChatQ never plays a song or video unless you approve it. A song request is only a line in a list until you play it. Every YouTube-lane request waits for your Approve button, and until then it is not shown on the stream overlay either; there is no setting that skips this.</li>
   <li><b>No paid or metered keys.</b> ChatQ uses no YouTube Data API, no search, and no title lookup: a video request is just the 11-character video code and the thumbnail YouTube serves from that code. Please do not add anything that needs someone's API key; services like that eventually ask for money.</li>
-  <li><b>Keep the strict content security policy.</b> The page may only talk to Kick's chat feed (and, only for videos, YouTube's thumbnail and player hosts). If you add a new host, you are choosing to trust it.</li>
+  <li><b>Keep the strict content security policy.</b> The page may only talk to Kick's chat feed (and, only for the lanes you add, YouTube, Spotify, SoundCloud or Jamendo hosts). If you add a new host, you are choosing to trust it.</li>
 </ul>
 <div class="box warn"><b>Copyright note.</b> Playing other people's music or videos on a live stream can break copyright rules, and the risk falls on <b>you, the streamer</b>, not on ChatQ or the viewer who asked. Platforms can mute, strike or ban for it. Some YouTube videos also block embedding and will not play inside ChatQ. Only play what you have the right to play, and approve only those.</div>
 

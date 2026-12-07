@@ -52,7 +52,10 @@
       lanes: null,
       // new in v3.2: the optional "!song" chat command that pops the Now Playing card (display only: it never posts in chat)
       // and how many seconds the card stays up. '' = off.
-      nowCmd: '', nowSecs: 8
+      nowCmd: '', nowSecs: 8,
+      // new in v3.3: the streamer's OWN free Jamendo client_id for the Jamendo lane. Stored in this browser only, never in a URL,
+      // never exported, never part of the code.
+      jamendoId: ''
     };
     // Mod command words are fixed (the "!" prefix is the same as the join command's, which always starts with "!").
     const MOD_WORDS = ['next', 'clear', 'open', 'close', 'draw'];
@@ -112,7 +115,7 @@
     // This does not read any lane setting, so a stored settings file cannot turn it off.
     function isApproved(e) { return !!e && e.approved === true && e.held !== true; }
     // May this entry appear on the stream overlay / Now Playing card? Unapproved video requests may not.
-    function isPublic(e, laneType) { return laneType === 'youtube' ? isApproved(e) : !(e && e.held); }
+    function isPublic(e, laneType) { return laneType === 'youtube' || isMusic(laneType) ? isApproved(e) : !(e && e.held); }
 
     function normalizeSlug(input) {
       let s = String(input == null ? '' : input).trim().toLowerCase();
@@ -173,9 +176,15 @@
     function typeDefaults(type) {
       if (type === 'youtube') return { name: 'YouTube', command: '!yt', type: 'youtube', maxEntries: 50, textMode: false };
       if (type === 'songs') return { name: 'Songs', command: '!sr', type: 'songs', maxEntries: 50, textMode: true };
+      if (type === 'spotify') return { name: 'Spotify', command: '!spotify', type: 'spotify', maxEntries: 50, textMode: false, hold: true };
+      if (type === 'soundcloud') return { name: 'SoundCloud', command: '!sc', type: 'soundcloud', maxEntries: 50, textMode: false, hold: true };
+      if (type === 'jamendo') return { name: 'Jamendo', command: '!jam', type: 'jamendo', maxEntries: 50, textMode: false, hold: true };
       return { name: 'Queue', command: '!q', type: 'text' };
     }
-    function laneType(t) { return t === 'youtube' ? 'youtube' : t === 'songs' ? 'songs' : 'text'; }
+    // Music PROVIDER lanes: each plays one service's own embed (Spotify, SoundCloud) or audio stream (Jamendo). All need approval first.
+    const MUSIC_TYPES = ['spotify', 'soundcloud', 'jamendo'];
+    function isMusic(type) { return MUSIC_TYPES.indexOf(type) !== -1; }
+    function laneType(t) { return t === 'youtube' ? 'youtube' : t === 'songs' ? 'songs' : isMusic(t) ? t : 'text'; }
     function sanitizeLane(raw) {
       if (!isObj(raw) || !validId(raw.id)) return null;
       const type = laneType(raw.type);
@@ -186,14 +195,14 @@
         id: raw.id, name: cleanText(raw.name, 24) || d.name, command: command, type: type,
         open: typeof raw.open === 'boolean' ? raw.open : true,
         maxEntries: clampInt(raw.maxEntries, 1, MAX_ENTRIES_CAP, d.maxEntries),
-        textMode: type === 'youtube' ? false : type === 'songs' ? true : (typeof raw.textMode === 'boolean' ? raw.textMode : true),
+        textMode: type === 'youtube' || isMusic(type) ? false : type === 'songs' ? true : (typeof raw.textMode === 'boolean' ? raw.textMode : true),
         overlay: typeof raw.overlay === 'boolean' ? raw.overlay : true,
-        perViewer: type === 'youtube' || type === 'songs' ? clampInt(raw.perViewer, 1, 10, 1) : 1,
-        cooldownSecs: type === 'songs' ? clampInt(raw.cooldownSecs, 0, 3600, 30) : 30,
-        hold: type === 'youtube', // approval is mandatory for anything playable; the stored value is ignored
+        perViewer: type === 'youtube' || type === 'songs' || isMusic(type) ? clampInt(raw.perViewer, 1, 10, 1) : 1,
+        cooldownSecs: type === 'songs' || isMusic(type) ? clampInt(raw.cooldownSecs, 0, 3600, 30) : 30,
+        hold: type === 'youtube' || isMusic(type), // approval is mandatory for anything playable; the stored value is ignored
         maxPlayMins: type === 'youtube' ? clampInt(raw.maxPlayMins, 0, 600, 0) : 0,
         volume: type === 'youtube' ? clampInt(raw.volume, 0, 100, 100) : 100,
-        playInOverlay: type === 'youtube' && raw.playInOverlay === true
+        playInOverlay: (type === 'youtube' || isMusic(type)) && raw.playInOverlay === true
       };
     }
     // Always returns 1..MAX_LANES lanes with unique ids and unique commands (a later duplicate is dropped).
@@ -232,11 +241,16 @@
       for (let i = 0; i < lanes.length; i++) {
         const rest = matchCommand(message, lanes[i].command);
         if (rest === null) continue;
-        // A song request that is really a YouTube id or link goes to the YouTube lane (if there is one): that lane
-        // has the thumbnail, the player and the "hold for approval" switch. Without a YouTube lane it stays a song.
-        if (lanes[i].type === 'songs' && songVideoId(rest)) {
-          const yt = lanes.find(function (l) { return l.type === 'youtube'; });
-          if (yt) return { lane: yt, rest: rest };
+        // A song request (!sr) is routed by what it contains: a YouTube id/link -> the YouTube lane, a Spotify track id/link -> the
+        // Spotify lane, "soundcloud artist/track" or a soundcloud.com link -> the SoundCloud lane, "jamendo <words>" -> the Jamendo
+        // lane. Each only if you HAVE such a lane; otherwise it stays an ordinary song request. Per-lane commands (!yt, !spotify,
+        // !sc, !jam) always work too and never need detection.
+        if (lanes[i].type === 'songs') {
+          const hit = detectProvider(rest);
+          if (hit) {
+            const target = lanes.find(function (l) { return l.type === hit.type; });
+            if (target) return { lane: target, rest: hit.rest };
+          }
         }
         return { lane: lanes[i], rest: rest };
       }
@@ -244,6 +258,19 @@
     }
     // The text after the first word of a command line ("!next songs" -> "songs").
     function commandArg(message) { return String(message == null ? '' : message).trim().replace(/^\S+\s*/, ''); }
+    // What does an !sr request contain? -> { type, rest } or null. Strict parsers decide; nothing here touches the network.
+    function detectProvider(rest) {
+      if (songVideoId(rest)) return { type: 'youtube', rest: rest };
+      if (parseSpotifyId(rest, true)) return { type: 'spotify', rest: rest };
+      const sc = /^(soundcloud)\s+(\S.*)$/i.exec(String(rest || '').trim());
+      if (sc && parseSoundcloudPath(sc[2])) return { type: 'soundcloud', rest: sc[2] };
+      // a bare "artist/track" is NOT detected here: "AC/DC - Thunderstruck" is a band, not a SoundCloud track. Links and the
+      // "soundcloud artist/track" form are; a !sc lane accepts the bare short form.
+      if (!sc && /^(https?:\/\/)?(www\.|m\.)?soundcloud\.com\//i.test(String(rest || '').trim().split(/\s+/)[0]) && parseSoundcloudPath(rest)) return { type: 'soundcloud', rest: rest };
+      const jm = /^jamendo\s+(\S.*)$/i.exec(String(rest || '').trim());
+      if (jm) return { type: 'jamendo', rest: jm[1] };
+      return null;
+    }
     function laneId() { return 'l' + Math.random().toString(36).slice(2, 8); }
     function checkLaneCommand(settings, command, exceptId) {
       const c = normalizeCommand(command);
@@ -326,6 +353,90 @@
     }
     function thumbUrl(vid) { return VID_RE.test(vid) ? 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg' : ''; }
 
+    /* ---------- music providers: STRICT id parsers (syntax only, no network) ----------
+     * Whatever a viewer types is first reduced to a small validated token here. Only that token is ever used to build an embed
+     * address, and only through encodeURIComponent / fixed templates, so chat text can never become part of a URL by accident. */
+    const SPOTIFY_ID_RE = /^[A-Za-z0-9]{22}$/;
+    const SPOTIFY_HOSTS = ['open.spotify.com'];
+    // Spotify track id (22 base62 characters) from: the bare id, an open.spotify.com/track/<id> link (also /intl-xx/track/<id>,
+    // any ?si= tracking), or a spotify:track:<id> uri. `bareStrict`: a bare 22-letter word must look random (digit or inner capital)
+    // so a 22-letter song title is not mistaken for an id (used by the smart !sr routing; a !spotify lane accepts any 22 base62).
+    function parseSpotifyId(input, bareStrict) {
+      const t = String(input == null ? '' : input).trim();
+      if (!t || t.length > 600) return null;
+      const tok = t.split(/\s+/)[0];
+      if (SPOTIFY_ID_RE.test(tok)) return bareStrict && !/[0-9]|.[A-Z]/.test(tok) ? null : tok;
+      const uri = /^spotify:track:([A-Za-z0-9]{22})$/.exec(tok);
+      if (uri) return uri[1];
+      let s = tok;
+      if (/^open\.spotify\.com\//i.test(s)) s = 'https://' + s;
+      if (!/^https?:\/\//i.test(s)) return null;
+      let u;
+      try { u = new URL(s); } catch (e) { return null; }
+      if (u.protocol !== 'https:' || u.username || u.password || u.port || SPOTIFY_HOSTS.indexOf(u.hostname.toLowerCase()) === -1) return null;
+      const m = /^\/(?:intl-[a-z]{2,5}(?:-[a-z]{2,4})?\/)?track\/([A-Za-z0-9]{22})\/?$/.exec(u.pathname);
+      return m ? m[1] : null;
+    }
+    // SoundCloud track = "artist/track" (two url slugs). Accepts a soundcloud.com / www. / m. link, or the short chat-friendly form
+    // "artist/track" (chat link filters often block links). Slugs: letters, digits, "-" and "_" only. Playlists (/sets/), profile
+    // pages and site sections are refused. Returns the canonical "artist/track" or null.
+    const SC_HOSTS = ['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com'];
+    const SC_SLUG_RE = /^[A-Za-z0-9_-]{1,100}$/;
+    const SC_RESERVED = ['discover', 'stream', 'you', 'search', 'upload', 'settings', 'charts', 'feed', 'pages', 'terms-of-use', 'popular', 'mobile', 'notifications', 'messages', 'people', 'stations', 'tags', 'jobs', 'imprint', 'community-guidelines', 'creators', 'go'];
+    function parseSoundcloudPath(input) {
+      const t = String(input == null ? '' : input).trim();
+      if (!t || t.length > 400) return null;
+      let tok = t.split(/\s+/)[0];
+      let path;
+      if (/^(https?:\/\/)?(www\.|m\.)?soundcloud\.com\//i.test(tok)) {
+        let u;
+        try { u = new URL(/^https?:/i.test(tok) ? tok : 'https://' + tok); } catch (e) { return null; }
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+        if (u.username || u.password || u.port || SC_HOSTS.indexOf(u.hostname.toLowerCase()) === -1) return null;
+        path = u.pathname.replace(/^\/+|\/+$/g, '');
+      } else {
+        path = tok.replace(/^\/+|\/+$/g, '');
+      }
+      const parts = path.split('/');
+      if (parts.length !== 2 || !SC_SLUG_RE.test(parts[0]) || !SC_SLUG_RE.test(parts[1])) return null;
+      if (SC_RESERVED.indexOf(parts[0].toLowerCase()) !== -1 || ['sets', 'likes', 'reposts', 'tracks', 'albums', 'followers', 'following', 'popular-tracks', 'comments'].indexOf(parts[1].toLowerCase()) !== -1) return null;
+      return parts[0] + '/' + parts[1];
+    }
+    // Official embed addresses, built ONLY from validated ids/paths.
+    function spotifyEmbedUrl(id) { return SPOTIFY_ID_RE.test(id) ? 'https://open.spotify.com/embed/track/' + id : ''; }
+    function soundcloudEmbedUrl(path) {
+      const p = parseSoundcloudPath(path);
+      return p && p === path ? 'https://w.soundcloud.com/player/?url=' + encodeURIComponent('https://soundcloud.com/' + p) + '&auto_play=true&hide_related=true&show_comments=false&visual=false' : '';
+    }
+    // Jamendo: the streamer's own client_id (free, from devportal.jamendo.com): letters/digits only. The audio address that comes
+    // back from the API is accepted ONLY from Jamendo's documented audio host over https.
+    const JAMENDO_ID_RE = /^[A-Za-z0-9]{4,40}$/;
+    const JAMENDO_AUDIO_HOSTS = ['prod-1.storage.jamendo.com'];
+    function jamendoAudioUrl(u) {
+      if (typeof u !== 'string' || !u || u.length > 600 || /[\s"'<>]/.test(u)) return '';
+      let x;
+      try { x = new URL(u); } catch (e) { return ''; }
+      if (x.protocol !== 'https:' || x.username || x.password || x.port || JAMENDO_AUDIO_HOSTS.indexOf(x.hostname) === -1) return '';
+      return x.href;
+    }
+    // Reduce ONE raw Jamendo API result to the few fields ChatQ keeps, or null if it is not usable. Everything is validated.
+    function sanitizeJamendoTrack(r) {
+      if (!isObj(r)) return null;
+      const id = typeof r.id === 'string' || typeof r.id === 'number' ? String(r.id) : '';
+      const audio = jamendoAudioUrl(r.audio);
+      if (!/^\d{1,12}$/.test(id) || !audio) return null;
+      const name = cleanText(typeof r.name === 'string' ? r.name : '', 100), artist = cleanText(typeof r.artist_name === 'string' ? r.artist_name : '', 80);
+      if (!name) return null;
+      return { id: id, title: name, artist: artist, audio: audio };
+    }
+    // The Jamendo search address for a viewer's words. The key and the words are encoded; nothing else is variable.
+    function jamendoSearchUrl(clientId, words) {
+      if (!JAMENDO_ID_RE.test(String(clientId || ''))) return '';
+      const q = cleanText(words, 80);
+      if (!q) return '';
+      return 'https://api.jamendo.com/v3.0/tracks/?client_id=' + encodeURIComponent(clientId) + '&format=json&limit=1&audioformat=mp32&search=' + encodeURIComponent(q);
+    }
+
     function sanitizeSettings(raw) {
       const r = raw && typeof raw === 'object' ? raw : {};
       const s = Object.assign({}, DEFAULT_SETTINGS);
@@ -349,6 +460,7 @@
       s.nowCmd = normalizeCommand(r.nowCmd) || '';
       if (s.nowCmd && (s.lanes.some(function (l) { return l.command.toLowerCase() === s.nowCmd.toLowerCase(); }) || (s.modCommands && modCollision(s.nowCmd)))) s.nowCmd = ''; // a lane command wins
       s.nowSecs = clampInt(r.nowSecs, 2, 60, DEFAULT_SETTINGS.nowSecs);
+      s.jamendoId = typeof r.jamendoId === 'string' && JAMENDO_ID_RE.test(r.jamendoId.trim()) ? r.jamendoId.trim() : '';
       if (s.modCommands && s.lanes.some(function (l) { return modCollision(l.command); })) s.modCommands = false; // collision: the join command wins
       s.drawCount = clampInt(r.drawCount, 1, DRAW_MAX_WINNERS, DEFAULT_SETTINGS.drawCount);
       if (typeof r.drawExclude === 'boolean') s.drawExclude = r.drawExclude;
@@ -392,6 +504,13 @@
         // new in v3: YouTube lane entries
         vid: typeof e.vid === 'string' && VID_RE.test(e.vid) ? e.vid : '', held: e.held === true, approved: e.approved === true, started: e.started === true
       };
+      // new in v3.3: provider entries. prov + pid are re-validated every time they are loaded, so a hand-edited or hostile save
+      // can never put anything but a real id, path or Jamendo audio address into an embed.
+      const prov = isMusic(e.prov) ? e.prov : '';
+      const pid = typeof e.pid === 'string' ? e.pid : '';
+      if (prov === 'spotify' && SPOTIFY_ID_RE.test(pid)) { out.prov = prov; out.pid = pid; }
+      else if (prov === 'soundcloud' && parseSoundcloudPath(pid) === pid) { out.prov = prov; out.pid = pid; }
+      else if (prov === 'jamendo' && /^\d{1,12}$/.test(pid) && jamendoAudioUrl(e.audio)) { out.prov = prov; out.pid = pid; out.audio = jamendoAudioUrl(e.audio); }
       if (Number.isFinite(e.err)) out.err = e.err;
       return out;
     }
@@ -449,6 +568,7 @@
       if (!settings.open && !input.manual) return { ok: false, reason: 'closed' };
       if (settings.type === 'youtube') return addVideo(q, settings, input, now);
       if (settings.type === 'songs') return addSong(q, settings, input, now);
+      if (isMusic(settings.type)) return addTrack(q, settings, input, now);
       const user = cleanUser(input.user);
       const key = nameKey(user);
       const text = settings.textMode ? cleanText(input.text, MAX_TEXT) : '';
@@ -531,6 +651,39 @@
       q.entries.push(entry);
       return { ok: true, action: 'added', entry: entry };
     }
+    /* Provider lane join (Spotify / SoundCloud / Jamendo). input.text is what followed the command.
+     *   spotify    -> a track id or open.spotify.com link;  soundcloud -> "artist/track" or a soundcloud.com link
+     *   jamendo    -> the page already searched Jamendo and passes the result as input.track (see sanitizeJamendoTrack)
+     * Anything else is 'invalid' and ignored silently. Same viewer limit and cooldown as the song lane. The entry is ALWAYS held:
+     * nothing is embedded or played until the streamer presses Approve. */
+    function addTrack(q, lane, input, now) {
+      let pid = '', text = '', audio = '';
+      if (lane.type === 'spotify') { pid = parseSpotifyId(input.text) || ''; text = 'Spotify track ' + pid; }
+      else if (lane.type === 'soundcloud') { pid = parseSoundcloudPath(input.text) || ''; text = pid; }
+      else if (lane.type === 'jamendo') {
+        const tr = sanitizeJamendoTrack(input.track);
+        if (tr) { pid = tr.id; audio = tr.audio; text = tr.artist ? tr.artist + ' - ' + tr.title : tr.title; }
+      }
+      if (!pid) return { ok: false, reason: 'invalid' };
+      const user = cleanUser(input.user);
+      const key = nameKey(user);
+      if (!input.manual) {
+        const mine = q.entries.filter(function (e) { return nameKey(e.user) === key; });
+        if (mine.filter(function (e) { return e.status === 'open'; }).length >= clampInt(lane.perViewer, 1, 10, 1)) return { ok: false, reason: 'viewer_cap' };
+        const cool = clampInt(lane.cooldownSecs, 0, 3600, 30) * 1000;
+        const last = mine.reduce(function (m, e) { return Math.max(m, e.joinedAt || 0); }, 0);
+        if (cool > 0 && last && now - last < cool) return { ok: false, reason: 'cooldown', waitSecs: Math.ceil((cool - (now - last)) / 1000) };
+      }
+      if (openEntries(q).length >= Math.min(lane.maxEntries, MAX_ENTRIES_CAP)) return { ok: false, reason: 'full' };
+      let id = input.id || (input.msgId ? 'm_' + input.msgId : genId());
+      if (q.entries.some(function (e) { return e.id === id; })) id = genId();
+      const entry = { id: id.slice(0, 80), user: user, text: cleanText(text, MAX_TEXT), joinedAt: now, status: 'open', doneAt: null,
+        src: input.manual ? 'manual' : 'chat', badges: input.manual ? [] : sanitizeBadges(input.badges), vid: '', held: !input.manual, approved: !!input.manual, started: false,
+        prov: lane.type, pid: pid };
+      if (audio) entry.audio = audio;
+      q.entries.push(entry);
+      return { ok: true, action: 'added', entry: entry };
+    }
     // "Artist - Title" -> { artist, title }. No " - " -> the whole text is the title. Pure text, never HTML.
     function splitSong(text) {
       const t = String(text == null ? '' : text).trim();
@@ -608,7 +761,7 @@
         const q = out[l.id] = sanitizeQueue(Object.prototype.hasOwnProperty.call(src, l.id) ? src[l.id] : null);
         // Data saved before approval was mandatory: a stored YouTube entry that nobody approved goes back to "held".
         // (The streamer's own hand-added entries count as approved.)
-        if (l.type === 'youtube') q.entries.forEach(function (e) {
+        if (l.type === 'youtube' || isMusic(l.type)) q.entries.forEach(function (e) {
           if (e.src === 'manual') e.approved = true;
           if (e.status === 'open' && e.approved !== true) e.held = true;
         });
@@ -907,7 +1060,11 @@
       findLane: findLane, newLaneId: laneId, routeCommand: routeCommand, commandArg: commandArg, checkLaneCommand: checkLaneCommand, addLane: addLane, updateLane: updateLane, removeLane: removeLane,
       parseVideoId: parseVideoId, songVideoId: songVideoId, thumbUrl: thumbUrl, sanitizeQueues: sanitizeQueues, sanitizePlaystate: sanitizePlaystate, markStarted: markStarted, setHeld: setHeld, addVideo: addVideo,
       // v3.2 songs
-      addSong: addSong, splitSong: splitSong, laneType: laneType
+      addSong: addSong, splitSong: splitSong, laneType: laneType, laneDefaults: typeDefaults,
+      // v3.3 music provider lanes
+      MUSIC_TYPES: MUSIC_TYPES, isMusic: isMusic, addTrack: addTrack, detectProvider: detectProvider, parseSpotifyId: parseSpotifyId,
+      parseSoundcloudPath: parseSoundcloudPath, spotifyEmbedUrl: spotifyEmbedUrl, soundcloudEmbedUrl: soundcloudEmbedUrl,
+      jamendoAudioUrl: jamendoAudioUrl, sanitizeJamendoTrack: sanitizeJamendoTrack, jamendoSearchUrl: jamendoSearchUrl
     };
   })();
   Core.CONST = Object.freeze({ MAX_TEXT: MAX_TEXT, MAX_ENTRIES_CAP: MAX_ENTRIES_CAP, MAX_LANES: MAX_LANES, DEFAULT_LANE_ID: DEFAULT_LANE_ID, SCHEMA: SCHEMA, DRAW_MAX_WINNERS: DRAW_MAX_WINNERS, DRAW_USERS_KEEP: DRAW_USERS_KEEP });

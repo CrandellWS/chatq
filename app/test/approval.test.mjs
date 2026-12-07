@@ -119,3 +119,18 @@ test('S2: Unicode name variants share one per-viewer limit (songs, YouTube and t
   assert.notEqual(Core.nameKey('Bob'), Core.nameKey('Rob'));
   assert.equal(Core.nameKey('Sam'), Core.nameKey('Sam‍'));
 });
+
+test('provider lanes: chat tracks are unapproved, hand-added ones approved, name variants share one cap, overlay hides them', () => {
+  for (const [type, cmd, text] of [['spotify', '!spotify', '4uLU6hMCjMI75M1A2tKUQC'], ['soundcloud', '!sc', 'artist/track']]) {
+    const lane = Core.sanitizeLane({ id: 'm', name: 'm', command: cmd, type, hold: false, cooldownSecs: 0 });
+    assert.equal(lane.hold, true);
+    const q = Core.sanitizeQueue(null);
+    const a = Core.addEntry(q, lane, { user: 'Sam', text }, 1).entry;
+    assert.deepEqual([a.held, Core.isApproved(a), Core.isPublic(a, type)], [true, false, false]);
+    assert.equal(Core.addEntry(q, lane, { user: 'Sam‍', text }, 2).reason, 'viewer_cap');
+    assert.equal(Core.addEntry(q, lane, { user: 'Ｓаm', text }, 3).reason, 'viewer_cap');
+    Core.setHeld(q, a.id, false);
+    assert.equal(Core.isPublic(a, type), true);
+    assert.equal(Core.isApproved(Core.addEntry(q, lane, { user: 'me', text, manual: true }, 4).entry), true);
+  }
+});

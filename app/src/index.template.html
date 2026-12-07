@@ -16,12 +16,15 @@
      YouTube lane: ONLY when a saved lane has type "youtube" (or the URL has yt=1) the policy also allows the IFrame
      API script (script-src https://www.youtube.com), the player frame (frame-src https://www.youtube-nocookie.com
      https://www.youtube.com) and thumbnails (img-src https://i.ytimg.com). Nothing else. A SONG lane (or the Now Playing
-     overlay) adds ONLY the thumbnail host, because a song request can be a video id. Without a YouTube lane the
+     overlay) adds ONLY the thumbnail host, because a song request can be a video id.
+     MUSIC PROVIDER lanes: a Spotify lane adds frame-src https://open.spotify.com, a SoundCloud lane frame-src https://w.soundcloud.com,
+     a Jamendo lane connect-src https://api.jamendo.com and media-src https://prod-1.storage.jamendo.com. Each only when such a lane exists. Without a YouTube lane the
      policy is byte for byte the one it was before lanes existed. -->
 <script>
 'use strict';
 (function () {
   var yt = false;
+  var sp = false, sc = false, jam = false; // music provider lanes: each adds ONLY its own host (Spotify frame, SoundCloud frame, Jamendo API + audio)
   var img = false; // thumbnails only (img-src https://i.ytimg.com): song lanes and the Now Playing overlay show them; no scripts, no frames
   var origins = [];
   var relay = [];
@@ -53,19 +56,25 @@
     try { saved = JSON.parse(window.localStorage.getItem('chatqueue_settings') || 'null'); } catch (e) { saved = null; }
     if (saved && typeof saved === 'object') add(saved.keyUrl);
     if (new URLSearchParams(location.search).get('yt') === '1') yt = true;
-    if (saved && Array.isArray(saved.lanes)) saved.lanes.forEach(function (l) { if (l && l.type === 'youtube') yt = true; if (l && l.type === 'songs') img = true; });
+    if (saved && Array.isArray(saved.lanes)) saved.lanes.forEach(function (l) { if (l && l.type === 'youtube') yt = true; if (l && l.type === 'songs') img = true; if (l && l.type === 'spotify') sp = true; if (l && l.type === 'soundcloud') sc = true; if (l && l.type === 'jamendo') jam = true; });
+    var qs = new URLSearchParams(location.search);
+    if (qs.has('spotify')) sp = true;
+    if (qs.has('sc')) sc = true;
+    if (qs.has('jam')) jam = true;
     if (new URLSearchParams(location.search).has('sr') || new URLSearchParams(location.search).get('view') === 'nowplaying') img = true;
     addRelay(new URLSearchParams(location.search).get('relay'));
     if (saved && typeof saved === 'object') addRelay(saved.relayUrl);
-  } catch (e) { origins = []; relay = []; yt = false; img = false; }
+  } catch (e) { origins = []; relay = []; yt = false; img = false; sp = false; sc = false; jam = false; }
   var extra = origins.concat(relay);
+  var frames = (yt ? ['https://www.youtube-nocookie.com', 'https://www.youtube.com'] : []).concat(sp ? ['https://open.spotify.com'] : [], sc ? ['https://w.soundcloud.com'] : []);
   var m = document.createElement('meta');
   m.httpEquiv = 'Content-Security-Policy';
   m.content = "default-src 'none'; script-src 'unsafe-inline'" + (yt ? ' https://www.youtube.com' : '') +
-    "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (extra.length ? ' ' + extra.join(' ') : '') +
-    (yt ? '; frame-src https://www.youtube-nocookie.com https://www.youtube.com' : '') +
-    '; img-src data:' + (yt || img ? ' https://i.ytimg.com' : '') + "; base-uri 'none'; form-action 'none'";
+    "; style-src 'unsafe-inline'; connect-src https://kick.com wss://ws-us2.pusher.com" + (extra.length ? ' ' + extra.join(' ') : '') + (jam ? ' https://api.jamendo.com' : '') +
+    (frames.length ? '; frame-src ' + frames.join(' ') : '') +
+    '; img-src data:' + (yt || img ? ' https://i.ytimg.com' : '') + (jam ? '; media-src https://prod-1.storage.jamendo.com' : '') + "; base-uri 'none'; form-action 'none'";
   window.__chatqImg = yt || img; // the app only builds thumbnail <img> tags if this policy allows them
+  window.__chatqMusic = { spotify: sp, soundcloud: sc, jamendo: jam }; // which provider hosts this page's policy allows
   window.__chatqYt = yt; // the app only loads the YouTube player if this policy allows it
   document.head.appendChild(m);
   window.__chatqKeyOrigins = origins.slice(); // read by the app: a keyUrl is only fetched if its origin is allowed here
@@ -256,6 +265,13 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
 @keyframes qOut{from{opacity:1;max-height:3em}to{opacity:0;transform:translateX(.8em);max-height:0;padding-top:0;padding-bottom:0;margin:0}}
 @media (prefers-reduced-motion:reduce){.enter,.leave{animation-duration:.01s}}
 
+/* ---------- music provider player ---------- */
+.mstage{margin:.4em 0}
+.mslot{max-width:560px}
+.mslot iframe,.mslot audio{display:block;width:100%;border-radius:12px}
+.ov-music .hint,.ov-music .mslot{font-size:.8em}
+.tag.pv{background:var(--accent2);color:#fff}
+
 /* ---------- Now Playing card (OBS) ----------
    To recolor it, change the four --np-* values below (that is exercise 2 in learn.html). */
 .nowplaying{--np-accent:#53fc18;--np-bg:rgba(14,16,20,.82);--np-text:#ffffff;--np-muted:#b4bccb;
@@ -328,6 +344,7 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
   <div id="notice" class="notice" role="status" aria-live="polite"></div>
 
   <div id="ytPlayers"></div>
+  <div id="musicPlayers"></div>
 
   <section class="panel" aria-labelledby="queueHeading">
     <div class="toolbar">
@@ -452,10 +469,11 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       <label for="laneAddCmd" class="vh">Lane chat command</label>
       <input id="laneAddCmd" type="text" placeholder="!command" maxlength="25" spellcheck="false" autocapitalize="off">
       <label for="laneAddType" class="vh">Lane type</label>
-      <select id="laneAddType"><option value="text">Text queue (songs, games, anything)</option><option value="songs">Song requests (!sr artist - title)</option><option value="youtube">YouTube videos</option></select>
+      <select id="laneAddType"><option value="text">Text queue (songs, games, anything)</option><option value="songs">Song requests (!sr artist - title)</option><option value="youtube">YouTube videos</option><option value="spotify">Spotify tracks (embed, needs approval)</option><option value="soundcloud">SoundCloud tracks (embed, needs approval)</option><option value="jamendo">Jamendo search (stream-safe, needs your free key)</option></select>
       <button type="submit" class="btn">Add lane</button>
     </form>
     <span class="err" id="laneAddErr" aria-live="polite"></span>
+    <p class="safety" id="musicSafety"><b>Music provider lanes.</b> <b>Spotify:</b> viewers send a Spotify track id or link; after you approve it, ChatQ shows Spotify's own embedded player. Full songs play only if you are logged into Spotify with <b>Premium</b> in that same browser or OBS source; otherwise Spotify plays 30-second previews. <b>SoundCloud:</b> a soundcloud.com track link or <code>artist/track</code>, shown in SoundCloud's own widget after approval. <b>Jamendo:</b> viewers type words, ChatQ searches Jamendo with <b>your own</b> free client_id and queues the top result, then plays Jamendo's audio stream after approval. Nothing is embedded or played before you press Approve, and requests waiting for approval never appear on the stream overlay. Copyright: Spotify and SoundCloud tracks are other people's music; playing them on a live stream can break copyright rules and the risk is yours. Jamendo's free streaming is for personal use: for streaming to an audience you need a Jamendo Licensing plan that covers it, see <a href="https://licensing.jamendo.com/en/legal/termsofuse" target="_blank" rel="noopener noreferrer">Jamendo's terms</a>.</p>
     <p class="safety" id="ytSafety">YouTube lane: viewers choose what plays. You are responsible for what plays on your stream (copyright, Kick and YouTube rules). Turn on <b>Hold videos for my approval</b> to see every request before it can play. ChatQ uses no YouTube API key and fetches no titles: it shows the requester, the 11-character video id and the thumbnail, and plays through YouTube's own embedded player. Some videos cannot be embedded; those are skipped.</p>
   </details>
 
@@ -465,6 +483,11 @@ html.mode-overlay,html.mode-overlay body{overflow:hidden;height:100%}
       <div class="field">
         <label for="setRows">Overlay rows</label>
         <input id="setRows" type="number" min="1" max="30" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label for="setJamId">Your Jamendo client_id (for the Jamendo lane; kept in this browser only)</label>
+        <input id="setJamId" type="password" maxlength="40" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="free key from devportal.jamendo.com">
+        <span class="err" id="setJamErr" aria-live="polite"></span>
       </div>
       <div class="field">
         <label for="setNowCmd">Now Playing command (shows the card for a few seconds; empty = off)</label>

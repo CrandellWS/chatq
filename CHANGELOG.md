@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 3.3.0 (branch music-lanes) - Music provider lanes
+
+### Added
+- **Spotify lane** (`!spotify`, track id or open.spotify.com link), **SoundCloud lane** (`!sc`, soundcloud.com track link or `artist/track`) and
+  **Jamendo lane** (`!jam <words>`, the streamer's own free client_id kept in the browser only). `!sr` routes by content to these lanes (and to the
+  YouTube lane) when they exist. Strict id/path parsers; official embeds / Jamendo audio stream.
+- **Approval is mandatory** for provider lanes and is enforced in the player path: unapproved requests are never embedded, played or shown on the overlay.
+- CSP: each lane type adds only its own hosts (open.spotify.com, w.soundcloud.com, api.jamendo.com, prod-1.storage.jamendo.com). Copyright note per provider
+  (README, lane editor, learn.html). learn.html: how a provider lane works.
+- Tests: `app/test/music.test.mjs`, `app/test/music-browser.test.mjs`.
+
+## Unreleased (approval and names)
 
 ### Fixed
 - **Approval is mandatory.** YouTube lanes no longer autoplay viewer requests: every chat request is held until the streamer approves it, the player only plays approved entries (a stored `hold:false` is ignored), and held requests are not drawn on the stream overlay.
